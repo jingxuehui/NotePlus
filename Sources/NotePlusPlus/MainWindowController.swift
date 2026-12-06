@@ -1521,7 +1521,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc private func menuAbout() {
         let alert = NSAlert()
         alert.messageText = "NotePlus+"
-        alert.informativeText = "原生 macOS 轻量文本/代码编辑器。\n仅复用宽松许可的编辑内核思路，不使用 Notepad++ 的代码或商标。"
+        alert.informativeText = "原生 macOS 轻量文本/代码编辑器。"
         alert.runModal()
     }
 
