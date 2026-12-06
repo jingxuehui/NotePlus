@@ -20,6 +20,8 @@ public struct EditorTheme {
     public let searchHighlight: NSColor
     /// 查找当前匹配的底色
     public let searchCurrent: NSColor
+    /// 文本选区底色（全选 / 拖选 / 双击选词）
+    public let selectionBackground: NSColor
 
     /// 供 App 侧按配色主题派生编辑器配色（成员合成初始化默认是 internal）
     public init(name: String, background: NSColor, foreground: NSColor,
@@ -28,7 +30,8 @@ public struct EditorTheme {
                 gutter: NSColor, gutterText: NSColor,
                 activeLine: NSColor, activeLineGutter: NSColor,
                 searchHighlight: NSColor = NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.62, alpha: 1),
-                searchCurrent: NSColor = NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.28, alpha: 1)) {
+                searchCurrent: NSColor = NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.28, alpha: 1),
+                selectionBackground: NSColor = .selectedTextBackgroundColor) {
         self.name = name
         self.background = background
         self.foreground = foreground
@@ -43,6 +46,7 @@ public struct EditorTheme {
         self.activeLineGutter = activeLineGutter
         self.searchHighlight = searchHighlight
         self.searchCurrent = searchCurrent
+        self.selectionBackground = selectionBackground
     }
 
     public static let light = EditorTheme(

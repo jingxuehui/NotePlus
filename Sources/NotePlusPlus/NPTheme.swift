@@ -95,6 +95,8 @@ struct NPColorTheme {
     let darkAccent: NSColor
 
     static let all: [NPColorTheme] = [
+        // 系统默认：跟随 macOS「系统设置 → 外观 → 强调色」，亮暗模式由系统自动适配
+        NPColorTheme(id: "system", title: "系统默认", dotColor: .controlAccentColor, lightAccent: .controlAccentColor, darkAccent: .controlAccentColor),
         NPColorTheme(id: "pearl", title: "珍珠", dotColor: npHex(0xFFFFFF), lightAccent: npHex(0x97A1B0), darkAccent: npHex(0xAEB8C6)),
         NPColorTheme(id: "mist", title: "薄雾", dotColor: npHex(0xDCE3EC), lightAccent: npHex(0x7E93AC), darkAccent: npHex(0x9DB0C6)),
         NPColorTheme(id: "graphite", title: "石墨", dotColor: npHex(0xB4B9C0), lightAccent: npHex(0x808A97), darkAccent: npHex(0x9AA5B1)),
@@ -181,6 +183,9 @@ extension NPColorTheme {
         // 亮色下浅底深字、暗色下深底亮字都能保证匹配文字可读
         let searchHighlight = background.blended(withFraction: isDark ? 0.38 : 0.30, of: accent) ?? background
         let searchCurrent = background.blended(withFraction: isDark ? 0.90 : 0.84, of: accent) ?? background
+        // 选区底色：系统默认的 selectedTextBackgroundColor 偏淡，用强调色半透明更醒目；
+        // 半透明是为了让语法色文字透出来，亮色 40% / 暗色 50%
+        let selectionBackground = accent.withAlphaComponent(isDark ? 0.65 : 0.55)
         return EditorTheme(
             name: title,
             background: background,
@@ -195,7 +200,8 @@ extension NPColorTheme {
             activeLine: activeLine,
             activeLineGutter: activeLineGutter,
             searchHighlight: searchHighlight,
-            searchCurrent: searchCurrent
+            searchCurrent: searchCurrent,
+            selectionBackground: selectionBackground
         )
     }
 
@@ -387,7 +393,7 @@ enum NPTheme {
 
     private(set) static var mode: NPThemeMode = .system
     /// 配色主题（强调色），缺省 JetBrains（与旧版淡紫一致）
-    private(set) static var colorTheme: NPColorTheme = NPColorTheme.by(id: "jetbrains") ?? NPColorTheme.all[10]
+    private(set) static var colorTheme: NPColorTheme = NPColorTheme.by(id: "jetbrains") ?? NPColorTheme.all[0]
 
     static var palette: NPPalette {
         (isDark ? NPPalette.dark : NPPalette.light).themed(with: colorTheme)

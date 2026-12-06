@@ -566,7 +566,7 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         textView.font = font
         textView.textColor = theme.foreground
         textView.insertionPointColor = theme.foreground
-        textView.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
+        textView.selectedTextAttributes = [.backgroundColor: theme.selectionBackground]
         // 宽度跟随滚动视图，长行按可视宽度折行（否则文本视图停在初始 800pt 宽）
         textView.minSize = NSSize(width: 0, height: 0)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -929,6 +929,8 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         // 关闭语法高亮时正文颜色走 textColor，也要跟随主题
         textView.textColor = theme.foreground
         textView.insertionPointColor = theme.foreground
+        // 选区底色跟随主题（全选 / 拖选 / 双击选词共用）
+        textView.selectedTextAttributes = [.backgroundColor: theme.selectionBackground]
         // 给 NSTextView 设字体会重刷整篇文本属性，超大文档下会卡死主线程：
         // 字体没变时直接跳过，文档过大时只影响后续输入（不重刷已有内容）
         if textView.font != font {
