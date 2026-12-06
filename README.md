@@ -105,5 +105,5 @@ NotePlusPlus/
 
 ## 许可与商标
 
-- 产品名固定为 NotePlus+，不使用 Notepad++ 的商标、图标、代码与 GPL 资源。
+- 产品名固定为 NotePlus+
 - Scintilla / Lexilla 采用 HPND 类宽松许可，允许闭源商用；本项目自身代码按自有许可处理。
