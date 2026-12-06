@@ -1,0 +1,1864 @@
+import AppKit
+import UniformTypeIdentifiers
+import NotePlusCore
+
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+    private let menuBar = NPMenuBarView()
+    private let toolBar = NPToolBarView()
+    /// 现代分窗：标签栏与编辑器包在同一张圆角窗格里
+    private let editorCard = NSView()
+    private let tabStrip = NPTabStrip()
+    private let container = NSView()
+    /// 卡片外层的阴影承载视图：阴影画在 wrapper 上，卡片自身继续裁剪圆角内容
+    private let editorShadow = NSView()
+    private let statusShadow = NSView()
+    /// 资源管理器侧栏的阴影承载视图（左右布局：左侧独立一列）
+    private let explorerShadow = NSView()
+    /// 底部独立圆角状态栏（随选中标签刷新）
+    private let statusBar = NPStatusBar()
+    /// 复制路径后在编辑器底部中央短暂显示的「已复制」提示
+    private let copiedToast = NPCopiedToastView()
+    private var copiedToastWorkItem: DispatchWorkItem?
+
+    private var tabs: [EditorTabViewController] = []
+    /// 启动时创建的空文档，会话恢复成功后会被移除，避免多出一个「未命名」标签
+    private var welcomeTab: EditorTabViewController?
+    private var selectedIndex = 0
+    /// 编辑器配色跟随全局主题
+    /// 编辑器配色跟随当前配色主题（背景 / 语法色随主题变化）
+    private var theme: EditorTheme { NPTheme.colorTheme.editorTheme(isDark: NPTheme.palette.isDark) }
+    private var fontSize: Double
+    private var tabWidth: Int
+    private var indentGuides: Bool
+    /// 卡片圆角（设置窗口可调）
+    private var cardRadius: CGFloat
+    /// 关闭最后一个窗口时退出程序（false = 隐藏到 Dock）
+    private var quitOnClose: Bool
+    /// 编辑器自动换行
+    private var editorWrap: Bool
+    /// 文档地图侧边栏全局显示
+    private var showDocumentMap: Bool
+    /// 字体平滑（当前仅记录偏好）
+    private var fontSmooth: Bool
+    /// 编辑过程中的防抖会话保存任务
+    private var persistWorkItem: DispatchWorkItem?
+    /// 会话恢复过程中不写入会话，避免把还没恢复完的标签列表覆盖掉
+    private var isRestoringSession = false
+
+    /// 界面缩放随设置变化，各栏高度按缩放因子计算（标题栏 35pt）
+    private var menuHeight: CGFloat { NPUI.scaled(35) }
+    private var toolHeight: CGFloat { NPUI.scaled(30) }
+    private var tabHeight: CGFloat { NPUI.scaled(30) }
+    /// 菜单栏左侧让出红黄绿按钮的宽度（系统按钮不随界面缩放，保持固定）
+    private let menuTitleInset: CGFloat = 78
+    /// 界面语言（设置窗口选择后记忆；当前仅简体中文可选）
+    private var uiLanguage: String = "zh-CN"
+    /// 各标签最近一次读写磁盘的修改时间，用于检测「被其他应用修改」
+    private var knownModification: [ObjectIdentifier: Date] = [:]
+    /// 轮询磁盘修改时间的定时器
+    private var externalChangeTimer: Timer?
+    /// 正在展示外部修改提示，避免重复弹窗
+    private var isPromptingExternalChange = false
+    /// 资源管理器侧边栏
+    private let explorer = NPExplorerView()
+    private var showExplorer = false
+    /// 侧栏宽度（可拖拽调整，180–480，持久化到会话）
+    private var explorerWidth: CGFloat = 230
+    /// 标签栏多行平铺（否则单行横向滚动）
+    private var tabWrap = false
+    /// 侧栏与编辑区之间的宽度拖拽条
+    private let sidebarResizer = NPSidebarResizer()
+    private let sidebarMinWidth: CGFloat = 180
+    private let sidebarMaxWidth: CGFloat = 480
+
+    init() {
+        let session = SessionStore.shared
+        // 恢复上次的外观模式（亮 / 暗 / 跟随系统）
+        NPTheme.apply(NPThemeMode(rawValue: session.appearanceMode) ?? .system, notify: false)
+        self.fontSize = session.fontSize
+        self.tabWidth = session.tabWidth
+        self.indentGuides = session.indentGuides
+        self.cardRadius = CGFloat(session.cornerRadius)
+        self.quitOnClose = session.quitOnClose
+        self.editorWrap = session.editorWrap
+        self.showDocumentMap = session.showDocumentMap
+        self.fontSmooth = session.fontSmooth
+        // 恢复配色主题 / 界面缩放 / 界面字体 / 界面语言（不广播，buildUI 完成后统一刷新）
+        NPTheme.applyColorTheme(session.colorTheme, notify: false)
+        NPUI.restore(scale: session.uiScale, fontName: session.uiFontName)
+        uiLanguage = session.language
+        showExplorer = session.showExplorer
+        explorerWidth = CGFloat(session.explorerWidth)
+        tabWrap = session.tabWrap
+        // 资源管理器文件夹必须在 buildUI / restoreSession 之前取出来：
+        // 这期间可能触发 persistSession()，会把 explorerPath 覆盖成空
+        let savedExplorerPaths = session.explorerPath
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 80, y: 60, width: 1100, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "NotePlus+"
+        // 标题栏不再显示文字（标题信息由标签栏与状态栏承载）
+        window.titleVisibility = .hidden
+        window.minSize = NSSize(width: 640, height: 420)
+        super.init(window: window)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(themeChanged),
+            name: NPTheme.didChange,
+            object: nil
+        )
+
+        // 内容延伸到标题栏：窗口内菜单栏并入最上方，与红黄绿按钮同排
+        window.titlebarAppearsTransparent = true
+        // 根视图换成支持文件拖放的容器：从 Finder / 桌面拖入文件即可打开
+        window.contentView = NPFileDropView(frame: NSRect(origin: .zero, size: window.frame.size))
+        window.delegate = self
+        buildUI()
+        restoreWindowFrame()
+        restoreSession()
+        applyEditorGlobals()
+        // 恢复资源管理器上次打开的文件夹（多个以换行分隔，兼容旧版单路径）
+        if let raw = savedExplorerPaths, !raw.isEmpty {
+            for path in raw.split(separator: "\n") where !path.isEmpty {
+                explorer.addFolder(URL(fileURLWithPath: String(path)))
+            }
+        }
+        // 子视图在属性初始化阶段就已创建（早于外观模式设置），这里统一广播一次刷新配色
+        NotificationCenter.default.post(name: NPTheme.didChange, object: nil)
+        startExternalChangeWatcher()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+
+    private func buildUI() {
+        guard let content = window?.contentView as? NPFileDropView else { return }
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NPTheme.palette.windowBackground.cgColor
+        // 拖入文件后逐个打开（已打开的文件会自动切换到对应标签）
+        content.onDropFiles = { [weak self] urls in
+            for url in urls { self?.openFile(url) }
+        }
+        content.addSubview(menuBar)
+        content.addSubview(explorerShadow)
+        content.addSubview(editorShadow)
+        content.addSubview(statusShadow)
+        // 拖拽条最后加入，保证压在两列之上可被点中
+        sidebarResizer.onResize = { [weak self] width in self?.setExplorerWidth(width) }
+        sidebarResizer.onResizeEnd = { [weak self] in self?.persistSession() }
+        content.addSubview(sidebarResizer)
+        copiedToast.isHidden = true
+        copiedToast.cornerRadius = cardRadius
+        content.addSubview(copiedToast)
+        editorShadow.wantsLayer = true
+        statusShadow.wantsLayer = true
+        explorerShadow.wantsLayer = true
+        editorShadow.addSubview(editorCard)
+        statusShadow.addSubview(statusBar)
+        explorerShadow.addSubview(explorer)
+
+        editorCard.wantsLayer = true
+        editorCard.addSubview(toolBar)
+        editorCard.addSubview(tabStrip)
+        editorCard.addSubview(container)
+        explorer.isHidden = !showExplorer
+        explorer.onRequestOpenFolder = { [weak self] in self?.openFolder() }
+        explorer.onOpenFile = { [weak self] url in self?.openFile(url) }
+        explorer.onClose = { [weak self] in self?.setExplorerVisible(false) }
+        explorer.onFoldersChanged = { [weak self] in self?.persistSession() }
+        applyCardStyle()
+
+        statusBar.onEncodingClick = { [weak self] in
+            guard let self, let tab = self.current, !tab.isImageTab else { return }
+            self.statusBar.popUpEncodingMenu(tab.makeEncodingMenu())
+        }
+        statusBar.onPathCopied = { [weak self] in
+            self?.showCopiedToast()
+        }
+
+        menuBar.leadingInset = menuTitleInset
+        menuBar.menus = makeMenus()
+        toolBar.target = self
+        toolBar.items = makeToolItems()
+
+        tabStrip.singleRowHeight = tabHeight
+        tabStrip.wrapsRows = tabWrap
+        tabStrip.onToggleWrap = { [weak self] in self?.toggleTabWrap() }
+        tabStrip.onSelect = { [weak self] index in
+            self?.select(index: index)
+        }
+        tabStrip.onClose = { [weak self] index in
+            self?.closeTab(at: index)
+        }
+        tabStrip.onPin = { [weak self] index in
+            self?.togglePin(at: index)
+        }
+        // 标签增删后行数可能变化，需重算标签栏高度（多行平铺）
+        tabStrip.onItemsChanged = { [weak self] in
+            self?.syncTabStripHeight()
+        }
+
+        layoutChrome(in: content.bounds)
+        welcomeTab = newDocument()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let content = window?.contentView else { return }
+        layoutChrome(in: content.bounds)
+        if !isRestoringSession { schedulePersist() }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if !isRestoringSession { schedulePersist() }
+    }
+
+    // 全屏时红黄绿按钮隐藏，菜单整体左移贴边；退出全屏后让回按钮宽度
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        menuBar.leadingInset = 10
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        menuBar.leadingInset = menuTitleInset
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+    }
+
+    /// 现代分窗样式：主窗格是一张带细边框的圆角卡片（圆角半径跟随设置）
+    private func applyCardStyle() {
+        let palette = NPTheme.palette
+        if let content = window?.contentView as? NPFileDropView {
+            content.overlayCornerRadius = cardRadius
+            content.refreshOverlayTheme()
+        }
+        editorCard.layer?.backgroundColor = palette.cardBackground.cgColor
+        editorCard.layer?.cornerRadius = cardRadius
+        editorCard.layer?.borderWidth = 1
+        editorCard.layer?.borderColor = palette.cardStroke.cgColor
+        editorCard.layer?.masksToBounds = true
+        // 资源管理器同样是独立圆角卡片（左右布局的左侧一列）
+        explorer.wantsLayer = true
+        explorer.layer?.cornerRadius = cardRadius
+        explorer.layer?.borderWidth = 1
+        explorer.layer?.borderColor = palette.cardStroke.cgColor
+        explorer.layer?.masksToBounds = true
+        applyShadow(editorShadow)
+        applyShadow(statusShadow)
+        applyShadow(explorerShadow)
+        // 标签与编辑器所在的容器铺编辑器底色，避免留白处透出窗口灰
+        container.wantsLayer = true
+        container.layer?.backgroundColor = palette.cardBackground.cgColor
+    }
+
+    private func layoutChrome(in bounds: NSRect) {
+        let menuTop = bounds.height - menuHeight
+        menuBar.frame = NSRect(x: 0, y: menuTop, width: bounds.width, height: menuHeight)
+
+        // 上方左右两列（左：资源管理器；右：工具栏 + 标签栏 + 编辑区），状态栏整条横跨窗口底部
+        let inset: CGFloat = NPUI.scaled(8)
+        let statusHeight: CGFloat = NPUI.scaled(28)
+        let paneGap: CGFloat = 8
+        let cardTop = menuTop - inset
+        let cardBottom = inset + statusHeight + paneGap
+        let cardHeight = max(cardTop - cardBottom, 0)
+        // 侧栏宽度：拖拽值夹在 180–480 之间，同时给右侧编辑区至少留 260 宽
+        let maxSidebarWidth = max(sidebarMinWidth,
+                                  min(sidebarMaxWidth, bounds.width - inset * 2 - paneGap - 260))
+        let sidebarWidth = min(max(explorerWidth, sidebarMinWidth), maxSidebarWidth)
+        let columnX = inset + (showExplorer ? sidebarWidth + paneGap : 0)
+        let columnWidth = max(bounds.width - inset - columnX, 0)
+
+        explorer.isHidden = !showExplorer
+        explorerShadow.isHidden = !showExplorer
+        explorer.frame = NSRect(x: 0, y: 0, width: sidebarWidth, height: cardHeight)
+        explorerShadow.frame = NSRect(x: inset, y: cardBottom, width: sidebarWidth, height: cardHeight)
+
+        // 拖拽条正好铺在两列之间的缝隙里，不影响两侧滚动条
+        sidebarResizer.isHidden = !showExplorer
+        sidebarResizer.currentWidth = sidebarWidth
+        sidebarResizer.frame = NSRect(x: inset + sidebarWidth, y: cardBottom,
+                                      width: paneGap, height: cardHeight)
+
+        statusShadow.frame = NSRect(x: inset, y: inset,
+                                    width: max(bounds.width - inset * 2, 0), height: statusHeight)
+        statusBar.frame = statusShadow.bounds
+        editorShadow.frame = NSRect(x: columnX, y: cardBottom, width: columnWidth, height: cardHeight)
+        editorCard.frame = editorShadow.bounds
+        let cardWidth = editorCard.bounds.width
+        // 提示气泡严格居中于编辑器卡片（而非按窗口宽度估算）
+        let toastSize = copiedToast.preferredSize
+        copiedToast.frame = NSRect(
+            x: editorShadow.frame.midX - toastSize.width / 2,
+            y: statusShadow.frame.maxY + 16,
+            width: toastSize.width,
+            height: toastSize.height
+        )
+        applyShadow(editorShadow)
+        applyShadow(statusShadow)
+        applyShadow(explorerShadow)
+
+        let toolY = max(cardHeight - toolHeight, 0)
+        // 多行平铺时标签栏按需变高（最多 6 行），编辑器相应让出高度；至少给编辑器留 60pt
+        let wrappedHeight = tabStrip.preferredHeight(forWidth: cardWidth) ?? tabHeight
+        let tabsHeight = tabWrap
+            ? max(min(wrappedHeight, toolY - 60), min(tabHeight, max(toolY, 0)))
+            : tabHeight
+        let tabY = max(toolY - tabsHeight, 0)
+        toolBar.frame = NSRect(x: 0, y: toolY, width: cardWidth, height: min(toolHeight, cardHeight))
+        tabStrip.frame = NSRect(x: 0, y: tabY, width: cardWidth, height: min(tabsHeight, max(toolY, 0)))
+        container.frame = NSRect(x: 0, y: 0, width: cardWidth, height: tabY)
+
+        menuBar.relayout()
+        toolBar.relayout()
+        tabStrip.relayout()
+        for tab in tabs {
+            tab.view.frame = container.bounds
+        }
+    }
+
+    /// 卡片投影：暗色下加重保证可见，亮色收得很淡以免把 #FDFDFD 窗口底色压灰
+    private func applyShadow(_ view: NSView) {
+        guard let layer = view.layer else { return }
+        let palette = NPTheme.palette
+        layer.shadowColor = NSColor.black.cgColor
+        layer.shadowOpacity = palette.isDark ? 0.40 : 0.05
+        layer.shadowRadius = palette.isDark ? 9 : 4
+        // AppKit 坐标 y 向上，负值让阴影落在卡片下方
+        layer.shadowOffset = NSSize(width: 0, height: palette.isDark ? -3 : -2)
+        layer.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: view.bounds.size),
+                                  cornerWidth: cardRadius, cornerHeight: cardRadius, transform: nil)
+    }
+
+    private var current: EditorTabViewController? {
+        guard tabs.indices.contains(selectedIndex) else { return nil }
+        return tabs[selectedIndex]
+    }
+
+    /// 新建文档默认命名：新文件 1.txt / 新文件 2.txt …（取当前未被占用的最小编号）
+    private func nextUntitledName() -> String {
+        let prefix = "新文件 "
+        let suffix = ".txt"
+        var used: Set<Int> = []
+        for tab in tabs where tab.document.fileURL == nil {
+            let name = tab.document.displayName
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
+            if let number = Int(name.dropFirst(prefix.count).dropLast(suffix.count)) {
+                used.insert(number)
+            }
+        }
+        var index = 1
+        while used.contains(index) { index += 1 }
+        return "\(prefix)\(index)\(suffix)"
+    }
+
+    @discardableResult
+    func newDocument(text: String = "", document: EditorDocument? = nil, isLargeFile: Bool = false) -> EditorTabViewController {
+        let doc: EditorDocument
+        if let document {
+            doc = document
+        } else {
+            var fresh = EditorDocument()
+            fresh.displayName = nextUntitledName()
+            doc = fresh
+        }
+        let controller = EditorTabViewController(
+            document: doc,
+            text: text,
+            theme: theme,
+            fontSize: fontSize,
+            tabWidth: tabWidth,
+            isLargeFile: isLargeFile
+        )
+        attach(controller)
+        select(index: tabs.count - 1)
+        return controller
+    }
+
+    /// 接上标题 / 内容 / 状态栏回调与全局外观设置（不挂视图、不入标签列表）
+    private func bindTabCallbacks(_ controller: EditorTabViewController) {
+        controller.onTitleChange = { [weak self] tab in
+            self?.updateTitle(for: tab)
+        }
+        controller.onContentChange = { [weak self] _ in
+            self?.schedulePersist()
+        }
+        controller.onStatusChange = { [weak self] tab in
+            guard let self, self.current === tab else { return }
+            self.refreshStatusBar()
+        }
+        controller.setIndentGuides(indentGuides)
+        // 全局换行设置只在新标签建立时生效（applyEditorGlobals 只处理已存在的标签）
+        if !controller.isImageTab {
+            controller.engine.wrapsText = editorWrap
+            // 编辑器上的文件拖放与窗口根视图同一套处理：拖入显示高亮框，松手打开
+            controller.engine.onFileDragHover = { [weak self] entered in
+                guard let self, let drop = self.window?.contentView as? NPFileDropView else { return }
+                entered ? drop.showDropOverlay() : drop.hideDropOverlay()
+            }
+            controller.engine.onFileDrop = { [weak self] urls in
+                guard let self else { return false }
+                for url in urls { self.openFile(url) }
+                return true
+            }
+        }
+    }
+
+    /// 把新建的标签控制器挂进编辑区容器，并接上标题 / 内容 / 状态栏回调
+    @discardableResult
+    private func attach(_ controller: EditorTabViewController) -> EditorTabViewController {
+        bindTabCallbacks(controller)
+        controller.view.frame = container.bounds
+        controller.view.autoresizingMask = [.width, .height]
+        container.addSubview(controller.view)
+        tabs.append(controller)
+        return controller
+    }
+
+    private func select(index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        // 惰性恢复：首次切到该标签时才从磁盘 / 快照读内容
+        loadPendingContentIfNeeded(for: tabs[index])
+        // 加载过程可能移除失效的占位标签，重新校验
+        guard tabs.indices.contains(index) else { return }
+        selectedIndex = index
+        for (i, tab) in tabs.enumerated() {
+            tab.view.isHidden = i != index
+            if i == index { tab.view.frame = container.bounds }
+        }
+        tabStrip.items = tabs.map { tabItem(for: $0) }
+        tabStrip.selectedIndex = index
+        window?.title = "\(tabs[index].document.title) — NotePlus+"
+        window?.makeFirstResponder(tabs[index].focusTarget)
+        refreshStatusBar()
+        // 资源管理器中同步高亮当前打开的文件（恢复会话时不做，避免启动就展开目录）
+        if showExplorer, !isRestoringSession, let url = tabs[index].document.fileURL {
+            explorer.revealFile(url)
+        }
+        // 记住当前选中的标签（恢复会话时定位到同一个标签）
+        if !isRestoringSession { schedulePersist() }
+    }
+
+    /// 用当前标签的数据刷新底部状态栏
+    private func refreshStatusBar() {
+        guard let tab = current else { return }
+        let snapshot = tab.statusSnapshot()
+        statusBar.update(
+            name: snapshot.name,
+            path: snapshot.path,
+            position: snapshot.position,
+            lines: snapshot.lines,
+            chars: snapshot.chars,
+            ending: snapshot.ending,
+            encoding: snapshot.encoding,
+            language: snapshot.language
+        )
+    }
+
+    /// 复制路径后在编辑器底部中央显示「已复制」，约 1.2 秒后淡出。
+    private func showCopiedToast() { showToast("已复制") }
+
+    /// 在编辑器底部中央显示一条简短提示，约 1.2 秒后淡出。
+    private func showToast(_ text: String) {
+        copiedToastWorkItem?.cancel()
+        copiedToast.applyTheme()
+        copiedToast.setMessage(text)
+        copiedToast.alphaValue = 1
+        copiedToast.isHidden = false
+        // 文案长度不同，气泡宽度变化后重新居中
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.25
+                self.copiedToast.animator().alphaValue = 0
+            }, completionHandler: {
+                self.copiedToast.isHidden = true
+                self.copiedToast.alphaValue = 1
+            })
+        }
+        copiedToastWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+    }
+
+    private func select(tab: EditorTabViewController) {
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        select(index: index)
+    }
+
+    func openDocument() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.text, .plainText, .sourceCode, .image]
+        panel.begin { [weak self] result in
+            guard result == .OK, let self else { return }
+            for url in panel.urls { self.openFile(url) }
+        }
+    }
+
+    /// 打开单个文件（已打开则切换过去）；资源管理器中点击文件也走这里
+    func openFile(_ url: URL) {
+        if let existing = tabs.first(where: { $0.document.fileURL == url }) {
+            select(tab: existing)
+            return
+        }
+        // 图片走只读预览标签
+        if FileKind.isImageExtension(url.pathExtension) {
+            openImageTab(url)
+            return
+        }
+        // 大文件先出标签再后台解码，避免点开时整个应用卡住
+        if FileKind.isLargeFile(at: url) {
+            let tab = makeLargePlaceholderTab(url: url, isPinned: false)
+            startLoadingLargeFile(url: url, into: tab)
+            return
+        }
+        do {
+            let loaded = try DocumentStore.shared.load(url: url)
+            newDocument(text: loaded.text, document: loaded.document, isLargeFile: loaded.isLarge)
+        } catch {
+            showError(error, context: "打开 \(url.lastPathComponent) 失败")
+        }
+    }
+
+    /// 大文件占位标签：先按文件名出标签，文本稍后由后台读入
+    private func makeLargePlaceholderTab(url: URL, isPinned: Bool) -> EditorTabViewController {
+        let doc = EditorDocument(
+            fileURL: url,
+            displayName: url.lastPathComponent,
+            encoding: .utf8,
+            lineEnding: .lf,
+            isDirty: false,
+            language: Language.detect(fileURL: url),
+            bookmarks: [],
+            lastSavedHash: ""
+        )
+        let tab = newDocument(text: "", document: doc, isLargeFile: true)
+        tab.isPinned = isPinned
+        tab.beginLoadingLargeFile()
+        return tab
+    }
+
+    /// 后台读取 + 解码 + 算行首，全部就绪后一次性灌进编辑器
+    private func startLoadingLargeFile(url: URL, into tab: EditorTabViewController) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let loaded = try DocumentStore.shared.load(url: url)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard self.tabs.contains(where: { $0 === tab }) else { return }
+                    // 先灌文本让内容尽快出来，行首缓存由引擎在后台补算
+                    tab.finishLoadingLargeFile(loaded, lineStarts: nil)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard self.tabs.contains(where: { $0 === tab }) else { return }
+                    if let index = self.tabs.firstIndex(where: { $0 === tab }) {
+                        self.closeTab(at: index)
+                    }
+                    self.showError(error, context: "打开 \(url.lastPathComponent) 失败")
+                }
+            }
+        }
+    }
+
+    /// 以只读预览标签打开图片；解码失败时提示无法打开
+    private func openImageTab(_ url: URL) {
+        guard let imageDocument = NPImageLoader.load(url: url) else {
+            let alert = NSAlert()
+            alert.messageText = "无法打开 \(url.lastPathComponent)"
+            alert.informativeText = "该图片无法解码，可能是格式不受支持或文件已损坏。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+        let controller = EditorTabViewController(imageDocument: imageDocument, theme: theme)
+        attach(controller)
+        select(index: tabs.count - 1)
+    }
+
+    // MARK: - 资源管理器
+
+    /// 设置侧栏宽度（拖拽回调）：夹到 180–480，并给编辑区留出最小宽度
+    private func setExplorerWidth(_ width: CGFloat) {
+        guard let content = window?.contentView else { return }
+        let inset: CGFloat = NPUI.scaled(8)
+        let paneGap: CGFloat = 8
+        let maxWidth = max(sidebarMinWidth,
+                           min(sidebarMaxWidth, content.bounds.width - inset * 2 - paneGap - 260))
+        let clamped = min(max(width, sidebarMinWidth), maxWidth).rounded()
+        guard abs(clamped - explorerWidth) > 0.5 else { return }
+        explorerWidth = clamped
+        layoutChrome(in: content.bounds)
+    }
+
+    /// 显示 / 隐藏资源管理器侧边栏
+    func setExplorerVisible(_ visible: Bool) {
+        guard visible != showExplorer else { return }
+        showExplorer = visible
+        explorer.isHidden = !visible
+        toolBar.items = makeToolItems()
+        menuBar.menus = makeMenus()
+        if let content = window?.contentView {
+            layoutChrome(in: content.bounds)
+        }
+        persistSession()
+    }
+
+    func toggleExplorer() { setExplorerVisible(!showExplorer) }
+
+    /// 切换标签栏「多行平铺 / 单行滚动」
+    func toggleTabWrap() { setTabWrap(!tabWrap) }
+
+    /// 设置标签栏溢出方式：true = 多行平铺，false = 单行横向滚动
+    func setTabWrap(_ on: Bool) {
+        guard on != tabWrap else { return }
+        tabWrap = on
+        tabStrip.wrapsRows = on
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+        persistSession()
+    }
+
+    /// 标签增删 / 标题变化后，多行平铺所需高度可能变了（行数增减），需要时重排界面
+    private func syncTabStripHeight() {
+        guard tabWrap, let content = window?.contentView else { return }
+        let width = tabStrip.frame.width
+        guard width > 1 else { return }
+        let needed = tabStrip.preferredHeight(forWidth: width) ?? tabHeight
+        guard abs(tabStrip.frame.height - needed) > 0.5 else { return }
+        layoutChrome(in: content.bounds)
+    }
+
+    func saveDocument(saveAs: Bool = false) {
+        guard let tab = current else { return }
+        // 图片标签是只读预览，禁止保存以免覆盖原图
+        guard !tab.isImageTab else {
+            showToast("图片为只读预览，不能保存")
+            return
+        }
+        if saveAs || tab.document.fileURL == nil {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = tab.document.displayName
+            panel.allowedContentTypes = [.plainText]
+            panel.begin { [weak self] result in
+                guard result == .OK, let url = panel.url, let self else { return }
+                self.performSave(tab: tab, url: url)
+            }
+            return
+        }
+        performSave(tab: tab, url: tab.document.fileURL)
+    }
+
+    /// 打开文件夹：追加为资源管理器根目录并在侧边栏展示（可一次选多个，点击文件才打开）。
+    func openFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.message = "选择文件夹，在资源管理器中浏览并打开文件（可多选）"
+        panel.prompt = "打开"
+        panel.begin { [weak self] result in
+            guard result == .OK, !panel.urls.isEmpty, let self else { return }
+            for url in panel.urls {
+                self.explorer.addFolder(url)
+            }
+            self.setExplorerVisible(true)
+        }
+    }
+
+    /// 保存全部：已有文件的标签直接写盘；未关联文件的新文档逐个走「另存为」面板。
+    func saveAllDocuments() {
+        var hasFailure = false
+        for tab in tabs where tab.document.fileURL != nil && !tab.isImageTab {
+            // 惰性占位标签：无未保存修改时磁盘内容已是最新，跳过；
+            // 有快照（可能未保存）则先加载真实内容再保存，避免把空文本写盘
+            if tab.isContentPending {
+                guard tab.document.isDirty else { continue }
+                loadPendingContentIfNeeded(for: tab)
+                guard !tab.isContentPending, tabs.contains(where: { $0 === tab }) else { continue }
+            }
+            do {
+                try DocumentStore.shared.save(text: tab.engine.text, document: &tab.document, to: tab.document.fileURL)
+                updateTitle(for: tab)
+                recordModification(for: tab)
+            } catch {
+                hasFailure = true
+                showError(error, context: "保存 \(tab.document.displayName) 失败")
+            }
+        }
+        if !hasFailure {
+            persistSession()
+        }
+        // 未关联文件的新文档不止当前一个：排队依次保存（取消某个不影响后续）
+        let untitled = tabs.filter { $0.document.fileURL == nil && $0.document.isDirty }
+        saveUntitledTabs(untitled)
+    }
+
+    /// 依次为未关联文件的新文档弹出「另存为」面板
+    private func saveUntitledTabs(_ queue: [EditorTabViewController]) {
+        guard let tab = queue.first else { return }
+        let remaining = Array(queue.dropFirst())
+        guard let index = tabs.firstIndex(of: tab) else {
+            saveUntitledTabs(remaining)
+            return
+        }
+        select(index: index)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = tab.document.displayName
+        panel.allowedContentTypes = [.plainText]
+        panel.begin { [weak self] result in
+            guard let self else { return }
+            if result == .OK, let url = panel.url {
+                self.performSave(tab: tab, url: url)
+            }
+            // 取消也继续处理后面的文档，避免「全部保存」只保存到一个
+            self.saveUntitledTabs(remaining)
+        }
+    }
+
+    private func performSave(tab: EditorTabViewController, url: URL?) {
+        do {
+            try DocumentStore.shared.save(text: tab.engine.text, document: &tab.document, to: url)
+            updateTitle(for: tab)
+            // 自己写入后更新基准时间，避免被误判为「外部修改」
+            recordModification(for: tab)
+            // 保存后立即更新会话：清除未保存快照，避免下次启动恢复成旧状态
+            persistSession()
+        } catch {
+            showError(error, context: "保存失败")
+        }
+    }
+
+    // MARK: - 外部修改检测
+
+    /// 每 2 秒检查一次已关联文件的标签，发现被其他应用修改后提示是否重新加载
+    private func startExternalChangeWatcher() {
+        externalChangeTimer?.invalidate()
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.checkExternalChanges()
+        }
+        // .common 模式：菜单弹出 / 拖动时也继续轮询
+        RunLoop.main.add(timer, forMode: .common)
+        externalChangeTimer = timer
+    }
+
+    private func fileModificationDate(of url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    /// 记录标签当前对应的磁盘修改时间（保存 / 重新加载后调用）
+    private func recordModification(for tab: EditorTabViewController) {
+        guard let url = tab.document.fileURL, let date = fileModificationDate(of: url) else { return }
+        knownModification[ObjectIdentifier(tab)] = date
+    }
+
+    private func checkExternalChanges() {
+        guard !isPromptingExternalChange else { return }
+        for tab in tabs where !tab.isImageTab {
+            guard let url = tab.document.fileURL, let date = fileModificationDate(of: url) else { continue }
+            let key = ObjectIdentifier(tab)
+            guard let known = knownModification[key] else {
+                // 首次见到该标签（打开 / 恢复会话）：以当前磁盘时间为基准
+                knownModification[key] = date
+                continue
+            }
+            guard date.timeIntervalSince(known) > 1 else { continue }
+            // 已有面板在展示时先跳过，下一轮再提示
+            guard window?.attachedSheet == nil else { return }
+            promptExternalChange(for: tab, newDate: date)
+            return
+        }
+    }
+
+    private func promptExternalChange(for tab: EditorTabViewController, newDate: Date) {
+        isPromptingExternalChange = true
+        // 先更新基准，保证用户选择后不会马上再次提示
+        knownModification[ObjectIdentifier(tab)] = newDate
+
+        let alert = NSAlert()
+        alert.messageText = "“\(tab.document.displayName)”已被其他应用修改"
+        alert.informativeText = tab.document.isDirty
+            ? "磁盘上的内容已变化，当前标签还有未保存的修改。重新加载会丢弃这些修改。"
+            : "磁盘上的内容已变化，是否重新加载最新内容？"
+        alert.addButton(withTitle: "重新加载")
+        alert.addButton(withTitle: "保留当前内容")
+
+        let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            self.isPromptingExternalChange = false
+            guard response == .alertFirstButtonReturn else { return }
+            if tab.reloadFromDisk() {
+                self.recordModification(for: tab)
+                self.updateTitle(for: tab)
+                self.persistSession()
+            }
+        }
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handle)
+        } else {
+            handle(alert.runModal())
+        }
+    }
+
+    func closeCurrentTab() {
+        closeTab(at: selectedIndex)
+    }
+
+    private func closeTab(at index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        select(index: index)
+        let tab = tabs[index]
+        if tab.document.isDirty {
+            let alert = NSAlert()
+            alert.messageText = "“\(tab.document.displayName)”有未保存的修改"
+            alert.informativeText = "是否先保存？"
+            alert.addButton(withTitle: "保存")
+            alert.addButton(withTitle: "不保存")
+            alert.addButton(withTitle: "取消")
+            let result = alert.runModal()
+            if result == .alertFirstButtonReturn { saveDocument() }
+            if result == .alertThirdButtonReturn { return }
+        }
+        tab.view.removeFromSuperview()
+        knownModification.removeValue(forKey: ObjectIdentifier(tab))
+        tabs.remove(at: index)
+        if tabs.isEmpty {
+            newDocument()
+        } else {
+            select(index: min(index, tabs.count - 1))
+            persistSession()
+        }
+    }
+
+    func toggleFind() { current?.toggleFindBar() }
+
+    /// 打开查找栏并展开替换行
+    func showFindBarWithReplace() { current?.showFindBarWithReplace() }
+
+    /// 对选中行（无选区则整篇/当前行）排序
+    func sortSelectedLines() { current?.sortSelectedLines() }
+
+    /// 增加选中行的缩进
+    func indentSelectedLines() { current?.indentSelectedLines() }
+
+    func toggleDocumentMap() {
+        guard let tab = current else { return }
+        tab.isMapVisible.toggle()
+    }
+
+    /// 标题栏主题按钮：点击按「亮 → 暗 → 跟随系统」循环切换
+    func cycleThemeMode() {
+        let modes = NPThemeMode.allCases
+        let index = modes.firstIndex(of: NPTheme.mode) ?? 0
+        setThemeMode(modes[(index + 1) % modes.count])
+    }
+
+    /// 切换整个应用的外观模式（亮 / 暗 / 跟随系统）
+    func setThemeMode(_ mode: NPThemeMode) {
+        guard mode != NPTheme.mode else { return }
+        NPTheme.apply(mode)
+        persistSession()
+    }
+
+    @objc private func themeChanged() { applyAppearance() }
+
+    /// 主题变化后刷新窗口底色、编辑器配色与标题栏主题按钮
+    private func applyAppearance() {
+        // 界面缩放变化后标签栏单行高度也要跟着变（多行平铺的高度基准）
+        tabStrip.singleRowHeight = tabHeight
+        if let content = window?.contentView {
+            content.layer?.backgroundColor = NPTheme.palette.windowBackground.cgColor
+            layoutChrome(in: content.bounds)
+        }
+        applyCardStyle()
+        copiedToast.applyTheme()
+        let editorTheme = theme
+        for tab in tabs { tab.setTheme(editorTheme) }
+        menuBar.menus = makeMenus()
+        toolBar.relayout()
+        statusBar.refreshAppearance()
+        // 标签条目按新缩放重建（字体/图标随界面缩放变化）
+        tabStrip.items = tabs.map { tabItem(for: $0) }
+        tabStrip.selectedIndex = selectedIndex
+        tabStrip.relayout()
+    }
+
+    /// 显示/隐藏缩进参考线（对所有标签生效并写入会话）
+    func toggleIndentGuides() {
+        setIndentGuides(!indentGuides)
+    }
+
+    /// 切换自动换行（工具栏按钮 / 视图菜单 / 设置开关共用）
+    func toggleEditorWrap() {
+        setEditorWrap(!editorWrap)
+    }
+
+    /// 把编辑器全局设置（换行 / 文档地图）应用到所有标签
+    private func applyEditorGlobals() {
+        for tab in tabs where !tab.isImageTab {
+            // 大文件同样按全局设置折行（排版是惰性的，不会因此卡顿）
+            tab.engine.wrapsText = editorWrap
+            tab.isMapVisible = tab.isLargeFile ? false : showDocumentMap
+        }
+    }
+
+    /// 直接设定编辑器全局选项（供设置窗口调用）
+    func setIndentGuides(_ visible: Bool) {
+        guard visible != indentGuides else { return }
+        indentGuides = visible
+        for tab in tabs { tab.setIndentGuides(visible) }
+        // 工具栏开关高亮与菜单勾选同步
+        toolBar.items = makeToolItems()
+        menuBar.menus = makeMenus()
+        persistSession()
+    }
+
+    func setEditorWrap(_ on: Bool) {
+        guard on != editorWrap else { return }
+        editorWrap = on
+        for tab in tabs where !tab.isImageTab {
+            tab.engine.wrapsText = on
+        }
+        // 工具栏开关高亮与菜单勾选同步
+        toolBar.items = makeToolItems()
+        menuBar.menus = makeMenus()
+        persistSession()
+    }
+
+    func setDocumentMapVisible(_ on: Bool) {
+        guard on != showDocumentMap else { return }
+        showDocumentMap = on
+        for tab in tabs { tab.isMapVisible = on }
+        persistSession()
+    }
+
+    /// 关闭最后一个窗口：true 退出程序，false 隐藏到 Dock
+    func setQuitOnClose(_ on: Bool) {
+        quitOnClose = on
+        persistSession()
+    }
+
+    /// 字体平滑偏好（当前仅记录，macOS 已不提供平滑开关）
+    func setFontSmooth(_ on: Bool) {
+        fontSmooth = on
+        persistSession()
+    }
+
+    func toggleBookmark() { current?.toggleBookmark() }
+
+    func setLanguage(_ language: Language) { current?.setLanguage(language) }
+    func setEncoding(_ encoding: String.Encoding) {
+        current?.setEncoding(encoding)
+        persistSession()
+    }
+    func setLineEnding(_ ending: LineEnding) {
+        current?.setLineEnding(ending)
+        persistSession()
+    }
+
+    func increaseFontSize(_ delta: CGFloat) {
+        fontSize = min(28, max(9, fontSize + Double(delta)))
+        let font = NSFont.monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular)
+        for tab in tabs { tab.engine.font = font }
+        persistSession()
+    }
+
+    // MARK: - 供设置窗口调用的外观设置
+
+    /// 直接设定编辑器字号（9–28pt）
+    func setEditorFontSize(_ size: Double) {
+        guard size != fontSize else { return }
+        increaseFontSize(CGFloat(size - fontSize))
+    }
+
+    /// 调整卡片圆角（0 = 无圆角）
+    func setCardCornerRadius(_ radius: CGFloat) {
+        guard radius != cardRadius else { return }
+        cardRadius = radius
+        copiedToast.cornerRadius = radius
+        applyCardStyle()
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+        persistSession()
+    }
+
+    /// 恢复外观默认值：跟随系统主题、13pt 字号、小圆角
+    func restoreAppearanceDefaults() {
+        setThemeMode(.system)
+        setEditorFontSize(13)
+        setCardCornerRadius(6)
+    }
+
+    private func tabItem(for tab: EditorTabViewController) -> NPTabItem {
+        NPTabItem(
+            title: tab.document.title,
+            icon: NPTabIcon.image(for: tab.document),
+            isPinned: tab.isPinned,
+            isDirty: tab.document.isDirty
+        )
+    }
+
+    /// 切换置顶：置顶标签统一排到最左侧（置顶组末尾），取消置顶则回到普通组开头。
+    private func togglePin(at index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        let tab = tabs[index]
+        tab.isPinned.toggle()
+        tabs.remove(at: index)
+        if tab.isPinned {
+            let insertAt = tabs.firstIndex(where: { !$0.isPinned }) ?? tabs.count
+            tabs.insert(tab, at: insertAt)
+        } else {
+            let insertAt = tabs.firstIndex(where: { $0.isPinned }).map { $0 + 1 } ?? 0
+            tabs.insert(tab, at: min(insertAt, tabs.count))
+        }
+        let newIndex = tabs.firstIndex(where: { $0 === tab }) ?? 0
+        selectedIndex = newIndex
+        for (i, item) in tabs.enumerated() {
+            item.view.isHidden = i != newIndex
+        }
+        tabStrip.items = tabs.map { tabItem(for: $0) }
+        tabStrip.selectedIndex = newIndex
+        window?.title = "\(tab.document.title) — NotePlus+"
+        window?.makeFirstResponder(tab.engine.view)
+        persistSession()
+    }
+
+    private func updateTitle(for tab: EditorTabViewController) {
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        tabStrip.items[index] = tabItem(for: tab)
+        tab.refreshStatusBar()
+        if current === tab { window?.title = "\(tab.document.title) — NotePlus+" }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let tab = current { window?.title = "\(tab.document.title) — NotePlus+" }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        persistSession()
+    }
+
+    /// 关闭主窗口：设置里关闭「关闭窗口时退出程序」时改为隐藏到 Dock
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        persistSession()
+        guard quitOnClose else {
+            sender.orderOut(nil)
+            return false
+        }
+        return true
+    }
+
+    /// 恢复上次的窗口位置与大小
+    private func restoreWindowFrame() {
+        guard let values = SessionStore.shared.windowFrame, values.count == 4 else { return }
+        let rect = NSRect(x: values[0], y: values[1], width: values[2], height: values[3])
+        guard rect.width >= 320, rect.height >= 240 else { return }
+        window?.setFrame(rect, display: false)
+    }
+
+    private func restoreSession() {
+        let session = SessionStore.shared
+        guard !session.records.isEmpty else { return }
+
+        isRestoringSession = true
+        defer { isRestoringSession = false }
+
+        var restored: [EditorTabViewController] = []
+        for record in session.records {
+            if let tab = makePendingTab(from: record) { restored.append(tab) }
+        }
+        guard !restored.isEmpty else { return }
+
+        // 恢复成功，移除启动时的空白标签
+        if let welcome = welcomeTab, let index = tabs.firstIndex(where: { $0 === welcome }) {
+            welcome.view.removeFromSuperview()
+            tabs.remove(at: index)
+        }
+        welcomeTab = nil
+
+        // 置顶标签稳定地排在左侧
+        if restored.contains(where: { $0.isPinned }) {
+            restored = restored.filter { $0.isPinned } + restored.filter { !$0.isPinned }
+        }
+        tabs = restored
+        tabStrip.items = tabs.map { tabItem(for: $0) }
+
+        let activeTab = restored.indices.contains(session.activeIndex) ? restored[session.activeIndex] : restored.first
+        if let activeTab {
+            select(tab: activeTab)
+        } else {
+            select(index: 0)
+        }
+        // 用恢复后的实际标签列表回写会话，清掉已删除文件/失效快照对应的记录
+        persistSession()
+    }
+
+    /// 惰性恢复：按会话记录创建只含元数据的占位标签（不读文件内容），首次选中时再加载。
+    private func makePendingTab(from record: SessionRecord) -> EditorTabViewController? {
+        // 无快照且文件已不存在：恢复时直接丢弃该记录（与原行为一致）
+        if record.snapshotFile == nil, !FileManager.default.fileExists(atPath: record.fileURL.path) {
+            return nil
+        }
+
+        let onDisk = FileManager.default.fileExists(atPath: record.fileURL.path)
+        let isImage = FileKind.isImageExtension(record.fileURL.pathExtension)
+        let doc = EditorDocument(
+            fileURL: onDisk ? record.fileURL : nil,
+            displayName: record.displayName ?? record.fileURL.lastPathComponent,
+            encoding: record.encodingRawValue.map { String.Encoding(rawValue: $0) } ?? .utf8,
+            lineEnding: record.lineEnding.flatMap { LineEnding(rawValue: $0) } ?? .lf,
+            isDirty: record.hasUnsavedChanges ?? false,
+            language: isImage ? .plainText : Language.detect(fileURL: record.fileURL),
+            bookmarks: Set(record.bookmarks),
+            lastSavedHash: "",
+            cursorLine: record.cursorLine,
+            cursorColumn: record.cursorColumn
+        )
+        let controller = EditorTabViewController(
+            document: doc, text: "", theme: theme,
+            fontSize: fontSize, tabWidth: tabWidth
+        )
+        attach(controller)
+        controller.isPinned = record.isPinned
+        controller.beginPendingRestore(record: record)
+        return controller
+    }
+
+    /// 首次选中惰性占位标签时，从快照 / 磁盘读入内容。
+    private func loadPendingContentIfNeeded(for tab: EditorTabViewController) {
+        guard tab.isContentPending, let record = tab.pendingSessionRecord else { return }
+        tab.clearPendingRestore()
+
+        // 图片：解码成功后整体替换占位标签，失败则移除占位
+        if FileKind.isImageExtension(record.fileURL.pathExtension) {
+            if let imageDocument = NPImageLoader.load(url: record.fileURL) {
+                let controller = EditorTabViewController(imageDocument: imageDocument, theme: theme)
+                replacePendingTab(tab, with: controller)
+            } else {
+                removePendingTab(tab)
+            }
+            return
+        }
+
+        // 大文件：换成「占位 + 后台加载」标签，避免选中时卡住界面
+        if record.snapshotFile == nil,
+           FileManager.default.fileExists(atPath: record.fileURL.path),
+           FileKind.isLargeFile(at: record.fileURL) {
+            let newTab = makeLargePlaceholderTab(url: record.fileURL, isPinned: record.isPinned)
+            replacePendingTab(tab, with: newTab)
+            startLoadingLargeFile(url: record.fileURL, into: newTab)
+            return
+        }
+
+        // 普通文本：优先未保存内容快照，其次磁盘文件
+        let snapshot = record.snapshotFile.flatMap { SessionStore.shared.loadSnapshot(named: $0) }
+        let onDisk = FileManager.default.fileExists(atPath: record.fileURL.path)
+        let diskLoaded: DocumentStore.LoadResult? = onDisk
+            ? try? DocumentStore.shared.load(url: record.fileURL)
+            : nil
+        guard let text = snapshot ?? diskLoaded?.text else {
+            removePendingTab(tab)
+            return
+        }
+        tab.finishPendingRestore(
+            text: text,
+            savedBaselineHash: diskLoaded.map { DocumentStore.hash($0.text) },
+            isLargeFile: false
+        )
+        // 快照内容与磁盘一致（或新文档无内容）时清除未保存标记，与原恢复行为一致
+        if let snapshot {
+            let diskText = diskLoaded?.text ?? ""
+            tab.document.isDirty = snapshot != diskText
+            if snapshot == diskText { tab.document.lastSavedHash = DocumentStore.hash(diskText) }
+            updateTitle(for: tab)
+        }
+    }
+
+    /// 用加载完成的标签替换惰性占位标签（保持原位置与选中状态）
+    private func replacePendingTab(_ old: EditorTabViewController, with new: EditorTabViewController) {
+        guard let oldIndex = tabs.firstIndex(where: { $0 === old }) else {
+            old.view.removeFromSuperview()
+            return
+        }
+        if let newIndex = tabs.firstIndex(where: { $0 === new }) {
+            // new 由 makeLargePlaceholderTab 创建（已挂在 tabs 尾部）：挪到 old 的位置再移除 old
+            tabs.swapAt(oldIndex, newIndex)
+            old.view.removeFromSuperview()
+            tabs.remove(at: newIndex)
+        } else {
+            bindTabCallbacks(new)
+            tabs[oldIndex] = new
+            old.view.removeFromSuperview()
+            new.view.frame = container.bounds
+            new.view.autoresizingMask = [.width, .height]
+            container.addSubview(new.view)
+        }
+        tabStrip.items = tabs.map { tabItem(for: $0) }
+        updateTitle(for: new)
+    }
+
+    /// 惰性加载失败（图片无法解码 / 文件读不到）：静默移除占位标签并回写会话
+    private func removePendingTab(_ tab: EditorTabViewController) {
+        guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
+        tab.view.removeFromSuperview()
+        tabs.remove(at: index)
+        tabStrip.items = tabs.map { tabItem(for: $0) }
+        persistSession()
+        if tabs.isEmpty {
+            newDocument()
+        } else if tabs.indices.contains(index) {
+            select(index: index)
+        } else {
+            select(index: tabs.count - 1)
+        }
+    }
+
+    func persistSession() {
+        persistWorkItem?.cancel()
+        var records: [SessionRecord] = []
+        var snapshotNames: Set<String> = []
+        for tab in tabs {
+            if var record = tab.pendingSessionRecord {
+                // 惰性占位标签：内容尚未读入，沿用恢复时的记录（保留快照引用），只同步置顶状态
+                record.isPinned = tab.isPinned
+                records.append(record)
+                if let name = record.snapshotFile { snapshotNames.insert(name) }
+                continue
+            }
+            var record = tab.sessionRecord()
+            if tab.needsSessionSnapshot,
+               let name = SessionStore.shared.writeSnapshotIfNeeded(tab.engine.text, for: tab.document.id) {
+                record.snapshotFile = name
+                snapshotNames.insert(name)
+            }
+            records.append(record)
+        }
+        SessionStore.shared.pruneSnapshots(keeping: snapshotNames)
+
+        // 全屏时窗口 frame 是全屏尺寸，不写入，保留退出全屏后的普通窗口尺寸
+        let isFullScreen = window?.styleMask.contains(.fullScreen) ?? false
+        let frame = (!isFullScreen ? window?.frame : nil).map {
+            [Double($0.origin.x), Double($0.origin.y), Double($0.width), Double($0.height)]
+        }
+        SessionStore.shared.update(
+            records: records,
+            activeIndex: selectedIndex,
+            themeName: theme.name,
+            fontSize: fontSize,
+            tabWidth: tabWidth,
+            indentGuides: indentGuides,
+            appearanceMode: NPTheme.mode.rawValue,
+            cornerRadius: Double(cardRadius),
+            quitOnClose: quitOnClose,
+            editorWrap: editorWrap,
+            showDocumentMap: showDocumentMap,
+            fontSmooth: fontSmooth,
+            colorTheme: NPTheme.colorTheme.id,
+            uiScale: Double(NPUI.scale),
+            uiFontName: NPUI.fontName ?? "",
+            language: uiLanguage,
+            explorerPath: explorer.folderPaths.joined(separator: "\n"),
+            showExplorer: showExplorer,
+            explorerWidth: Double(explorerWidth),
+            tabWrap: tabWrap,
+            windowFrame: frame
+        )
+    }
+
+    /// 编辑过程中防抖保存会话，避免强杀/崩溃时丢失标签与未保存内容
+    private func schedulePersist() {
+        persistWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.persistSession() }
+        persistWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: item)
+    }
+
+    // MARK: - 窗口内自绘菜单
+
+    private func menuItem(
+        _ title: String,
+        action: Selector? = nil,
+        key: String = "",
+        target: AnyObject? = nil,
+        represented: Any? = nil
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = target
+        item.representedObject = represented
+        return item
+    }
+
+    /// 工具栏条目：开关型按钮（自动换行）按当前设置决定是否高亮
+    private func makeToolItems() -> [NPToolBarView.Item] {
+        [
+            NPToolBarView.Item("", "新建文件 (Cmd+N)", #selector(menuNew), image: NPToolBarIcon.newFile),
+            NPToolBarView.Item("", "打开文件 (Cmd+O)", #selector(menuOpen), image: NPToolBarIcon.openFile),
+            NPToolBarView.Item("", "打开文件夹 (Cmd+Shift+O)", #selector(menuOpenFolder), image: NPToolBarIcon.openFolder),
+            NPToolBarView.Item("", "保存 (Cmd+S)", #selector(menuSave), separated: true, image: NPToolBarIcon.save),
+            NPToolBarView.Item("", "另存为 (Cmd+Shift+S)", #selector(menuSaveAs), image: NPToolBarIcon.saveAs),
+            NPToolBarView.Item("", "全部保存 (Cmd+Option+S)", #selector(menuSaveAll), image: NPToolBarIcon.saveAll),
+            NPToolBarView.Item("arrow.uturn.backward", "撤销 (Cmd+Z)", NSSelectorFromString("undo:"), responder: true, separated: true),
+            NPToolBarView.Item("arrow.uturn.forward", "重做 (Cmd+Shift+Z)", NSSelectorFromString("redo:"), responder: true),
+            NPToolBarView.Item("scissors", "剪切 (Cmd+X)", NSSelectorFromString("cut:"), responder: true, separated: true),
+            NPToolBarView.Item("doc.on.doc", "复制 (Cmd+C)", NSSelectorFromString("copy:"), responder: true),
+            NPToolBarView.Item("clipboard", "粘贴 (Cmd+V)", NSSelectorFromString("paste:"), responder: true),
+            NPToolBarView.Item("magnifyingglass", "查找 (Cmd+F)", #selector(menuFind), separated: true),
+            NPToolBarView.Item("", "替换 (Cmd+Option+F)", #selector(menuReplace), image: NPToolBarIcon.replace),
+            NPToolBarView.Item("plus.magnifyingglass", "放大字体 (Cmd++)", #selector(menuZoomIn), separated: true),
+            NPToolBarView.Item("minus.magnifyingglass", "缩小字体 (Cmd+-)", #selector(menuZoomOut)),
+            NPToolBarView.Item("arrow.up.arrow.down", "行排序", #selector(menuSortLines), separated: true),
+            NPToolBarView.Item("increase.indent", "显示缩进参考线", #selector(menuIndentGuides), active: indentGuides),
+            NPToolBarView.Item("arrow.turn.down.left", "自动换行", #selector(menuToggleEditorWrap), active: editorWrap),
+            NPToolBarView.Item("sidebar.left", "文档地图 (Cmd+Shift+M)", #selector(menuMap), separated: true),
+            NPToolBarView.Item("bookmark", "书签 (Cmd+B)", #selector(menuBookmark))
+        ]
+    }
+
+    private func makeMenus() -> [NPMenuBarView.MenuSpec] {
+        let file = NSMenu(title: "文件")
+        file.addItem(menuItem("新建", action: #selector(menuNew), key: "n", target: self))
+        file.addItem(menuItem("打开…", action: #selector(menuOpen), key: "o", target: self))
+        file.addItem(menuItem("打开文件夹…", action: #selector(menuOpenFolder), key: "O", target: self))
+        file.addItem(NSMenuItem.separator())
+        file.addItem(menuItem("保存", action: #selector(menuSave), key: "s", target: self))
+        file.addItem(menuItem("另存为…", action: #selector(menuSaveAs), key: "S", target: self))
+        let saveAllItem = menuItem("全部保存", action: #selector(menuSaveAll), key: "s", target: self)
+        saveAllItem.keyEquivalentModifierMask = [.command, .option]
+        file.addItem(saveAllItem)
+        file.addItem(NSMenuItem.separator())
+        file.addItem(menuItem("关闭标签", action: #selector(menuCloseTab), key: "w", target: self))
+        file.addItem(NSMenuItem.separator())
+        file.addItem(menuItem("退出", action: #selector(menuQuit), key: "q", target: self))
+
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(menuItem("撤销", action: NSSelectorFromString("undo:"), key: "z"))
+        edit.addItem(menuItem("重做", action: NSSelectorFromString("redo:"), key: "Z"))
+        edit.addItem(NSMenuItem.separator())
+        edit.addItem(menuItem("剪切", action: NSSelectorFromString("cut:"), key: "x"))
+        edit.addItem(menuItem("复制", action: NSSelectorFromString("copy:"), key: "c"))
+        edit.addItem(menuItem("粘贴", action: NSSelectorFromString("paste:"), key: "v"))
+        edit.addItem(menuItem("全选", action: NSSelectorFromString("selectAll:"), key: "a"))
+        edit.addItem(NSMenuItem.separator())
+        edit.addItem(menuItem("查找", action: #selector(menuFind), key: "f", target: self))
+        let replaceItem = menuItem("替换", action: #selector(menuReplace), key: "f", target: self)
+        replaceItem.keyEquivalentModifierMask = [.command, .option]
+        edit.addItem(replaceItem)
+        edit.addItem(menuItem("书签", action: #selector(menuBookmark), key: "b", target: self))
+        edit.addItem(NSMenuItem.separator())
+        edit.addItem(menuItem("行排序", action: #selector(menuSortLines), target: self))
+        edit.addItem(menuItem("增加缩进", action: #selector(menuIndent), target: self))
+
+        let search = NSMenu(title: "搜索")
+        search.addItem(menuItem("查找", action: #selector(menuFind), key: "f", target: self))
+        search.addItem(menuItem("查找下一个", action: #selector(menuFindNext), key: "", target: self))
+        search.addItem(NSMenuItem.separator())
+        search.addItem(menuItem("文档地图", action: #selector(menuMap), key: "M", target: self))
+
+        // 主题子菜单：亮 / 暗 / 跟随系统
+        let themeMenu = NSMenu(title: "主题")
+        for mode in NPThemeMode.allCases {
+            let item = menuItem(mode.title, action: #selector(menuThemeMode(_:)), key: "", target: self, represented: mode.rawValue)
+            item.state = mode == NPTheme.mode ? .on : .off
+            themeMenu.addItem(item)
+        }
+
+        let explorerItem = menuItem("资源管理器", action: #selector(menuToggleExplorer), key: "e", target: self)
+        explorerItem.keyEquivalentModifierMask = [.command, .shift]
+        explorerItem.state = showExplorer ? .on : .off
+
+        let view = NSMenu(title: "视图")
+        view.addItem(explorerItem)
+        view.addItem(menuItem("文档地图", action: #selector(menuMap), key: "M", target: self))
+        let themeItem = menuItem("主题", key: "t")
+        themeItem.submenu = themeMenu
+        view.addItem(themeItem)
+        view.addItem(NSMenuItem.separator())
+        view.addItem(menuItem("放大字体", action: #selector(menuZoomIn), key: "+", target: self))
+        view.addItem(menuItem("缩小字体", action: #selector(menuZoomOut), key: "-", target: self))
+        view.addItem(NSMenuItem.separator())
+        let guidesItem = menuItem("显示缩进参考线", action: #selector(menuIndentGuides), target: self)
+        guidesItem.state = indentGuides ? .on : .off
+        view.addItem(guidesItem)
+        let wrapItem = menuItem("自动换行", action: #selector(menuToggleEditorWrap), target: self)
+        wrapItem.state = editorWrap ? .on : .off
+        view.addItem(wrapItem)
+
+        let encoding = NSMenu(title: "编码")
+        for enc in EncodingDetector.allSupported() {
+            encoding.addItem(menuItem(
+                EncodingDetector.displayName(enc),
+                action: #selector(menuEncoding(_:)),
+                target: self,
+                represented: enc.rawValue
+            ))
+        }
+        encoding.addItem(NSMenuItem.separator())
+        let lineEndingItem = menuItem("换行符")
+        let lineEndingMenu = NSMenu(title: "换行符")
+        for ending in LineEnding.allCases {
+            lineEndingMenu.addItem(menuItem(
+                ending.symbol,
+                action: #selector(menuLineEnding(_:)),
+                target: self,
+                represented: ending.rawValue
+            ))
+        }
+        lineEndingItem.submenu = lineEndingMenu
+        encoding.addItem(lineEndingItem)
+
+        let language = NSMenu(title: "语言")
+        for value in Language.allCases {
+            language.addItem(menuItem(
+                value.rawValue,
+                action: #selector(menuLanguage(_:)),
+                target: self,
+                represented: value.rawValue
+            ))
+        }
+
+        let settings = NSMenu(title: "设置")
+        settings.addItem(menuItem("首选项…", action: #selector(menuPreferences), key: ",", target: self))
+
+        let help = NSMenu(title: "帮助")
+        help.addItem(menuItem("关于 NotePlus+", action: #selector(menuAbout), target: self))
+
+        return [
+            NPMenuBarView.MenuSpec("文件", file, symbol: "folder"),
+            NPMenuBarView.MenuSpec("编辑", edit, symbol: "square.and.pencil"),
+            NPMenuBarView.MenuSpec("搜索", search, symbol: "magnifyingglass"),
+            NPMenuBarView.MenuSpec("视图", view, symbol: "eye"),
+            NPMenuBarView.MenuSpec("编码", encoding, symbol: "doc.text"),
+            NPMenuBarView.MenuSpec("语言", language, symbol: "curlybraces"),
+            NPMenuBarView.MenuSpec("帮助", help, symbol: "questionmark.circle"),
+            NPMenuBarView.MenuSpec(
+                "资源管理器 (Cmd+Shift+E)",
+                symbol: "sidebar.leading",
+                iconOnly: true,
+                active: showExplorer,
+                onTap: { [weak self] in self?.toggleExplorer() }
+            ),
+            NPMenuBarView.MenuSpec(
+                "主题",
+                symbol: NPTheme.mode.symbol.isEmpty ? nil : NPTheme.mode.symbol,
+                iconOnly: true,
+                image: NPTheme.mode.titleBarIcon,
+                onTap: { [weak self] in self?.cycleThemeMode() }
+            ),
+            NPMenuBarView.MenuSpec(
+                "设置",
+                settings,
+                symbol: "gearshape",
+                iconOnly: true,
+                onTap: { [weak self] in self?.showSettings() }
+            )
+        ]
+    }
+
+    @objc private func menuNew() { newDocument() }
+    @objc private func menuOpen() { openDocument() }
+    @objc private func menuOpenFolder() { openFolder() }
+    @objc private func menuToggleExplorer() { toggleExplorer() }
+    @objc private func menuSave() { saveDocument() }
+    @objc private func menuSaveAs() { saveDocument(saveAs: true) }
+    @objc private func menuSaveAll() { saveAllDocuments() }
+    @objc private func menuCloseTab() { closeCurrentTab() }
+    @objc private func menuQuit() { NSApp.terminate(nil) }
+    @objc private func menuFind() { toggleFind() }
+    @objc private func menuReplace() { current?.showFindBarWithReplace() }
+    @objc private func menuSortLines() { current?.sortSelectedLines() }
+    @objc private func menuIndent() { current?.indentSelectedLines() }
+    @objc private func menuIndentGuides() { toggleIndentGuides() }
+    @objc private func menuToggleEditorWrap() { toggleEditorWrap() }
+    @objc private func menuFindNext() { current?.findNext() }
+    @objc private func menuBookmark() { toggleBookmark() }
+    @objc private func menuMap() { toggleDocumentMap() }
+    @objc private func menuThemeMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = NPThemeMode(rawValue: raw) else { return }
+        setThemeMode(mode)
+    }
+    @objc private func menuZoomIn() { increaseFontSize(1) }
+    @objc private func menuZoomOut() { increaseFontSize(-1) }
+
+    @objc private func menuLanguage(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let value = Language(rawValue: raw) else { return }
+        setLanguage(value)
+    }
+
+    @objc private func menuEncoding(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? UInt else { return }
+        setEncoding(String.Encoding(rawValue: raw))
+    }
+
+    @objc private func menuLineEnding(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let value = LineEnding(rawValue: raw) else { return }
+        setLineEnding(value)
+    }
+
+    @objc private func menuPreferences() {
+        showSettings()
+    }
+
+    // MARK: - 设置窗口（外观等设置即时生效）
+
+    private var settingsController: NPSettingsWindowController?
+
+    /// 打开设置窗口（标题栏齿轮 / 设置菜单「首选项…」/ Cmd+,）
+    func showSettings() {
+        if settingsController == nil {
+            settingsController = NPSettingsWindowController(coordinator: self)
+        }
+        settingsController?.showWindow(nil)
+        settingsController?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func menuAbout() {
+        let alert = NSAlert()
+        alert.messageText = "NotePlus+"
+        alert.informativeText = "原生 macOS 轻量文本/代码编辑器。\n仅复用宽松许可的编辑内核思路，不使用 Notepad++ 的代码或商标。"
+        alert.runModal()
+    }
+
+    private func showError(_ error: Error, context: String) {
+        let alert = NSAlert()
+        alert.messageText = context
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
+
+}
+
+/// 设置窗口通过该协议读取/修改主窗口的外观设置（即时生效并持久化）
+extension MainWindowController: NPSettingsCoordinator {
+    var currentThemeMode: NPThemeMode { NPTheme.mode }
+    var editorFontSize: Double { fontSize }
+    var cardCornerRadius: CGFloat { cardRadius }
+    var quitOnCloseEnabled: Bool { quitOnClose }
+    var editorWraps: Bool { editorWrap }
+    var showsDocumentMap: Bool { showDocumentMap }
+    var showsIndentGuides: Bool { indentGuides }
+    var fontSmoothEnabled: Bool { fontSmooth }
+    var tabWrapEnabled: Bool { tabWrap }
+    var colorThemeId: String { NPTheme.colorTheme.id }
+    var uiScaleValue: Double { Double(NPUI.scale) }
+    var uiFontFamilyName: String? { NPUI.fontName }
+    var languageId: String { uiLanguage }
+
+    func settingsSetTheme(_ mode: NPThemeMode) { setThemeMode(mode) }
+    func settingsSetFontSize(_ size: Double) { setEditorFontSize(size) }
+    func settingsSetCornerRadius(_ radius: CGFloat) { setCardCornerRadius(radius) }
+    func settingsSetQuitOnClose(_ on: Bool) { setQuitOnClose(on) }
+    func settingsSetEditorWrap(_ on: Bool) { setEditorWrap(on) }
+    func settingsSetDocumentMap(_ on: Bool) { setDocumentMapVisible(on) }
+    func settingsSetIndentGuides(_ on: Bool) { setIndentGuides(on) }
+    func settingsSetFontSmooth(_ on: Bool) { setFontSmooth(on) }
+    func settingsSetTabWrap(_ on: Bool) { setTabWrap(on) }
+    func settingsRestoreDefaults() { restoreAppearanceDefaults() }
+
+    func settingsPreviewColorTheme(_ id: String?) {
+        NPTheme.applyColorTheme(id ?? SessionStore.shared.colorTheme)
+    }
+
+    func settingsSetColorTheme(_ id: String) {
+        NPTheme.applyColorTheme(id)
+        persistSession()
+    }
+
+    func settingsPreviewUIScale(_ scale: Double?) {
+        NPUI.setScale(scale ?? SessionStore.shared.uiScale)
+    }
+
+    func settingsSetUIScale(_ scale: Double) {
+        NPUI.setScale(scale)
+        persistSession()
+    }
+
+    func settingsPreviewUIFont(_ name: String?) {
+        NPUI.setFontName(name ?? SessionStore.shared.uiFontName)
+    }
+
+    func settingsSetUIFont(_ name: String?) {
+        NPUI.setFontName(name)
+        persistSession()
+    }
+
+    func settingsSetLanguage(_ id: String) {
+        guard uiLanguage != id else { return }
+        uiLanguage = id
+        persistSession()
+    }
+}
+
+/// 复制文件路径后的「已复制」提示气泡，位于编辑器底部中央。
+/// 圆角跟随设置（无圆角 / 小圆角 / 大圆角），自行监听主题变化刷新配色；不拦截鼠标事件。
+final class NPCopiedToastView: NSView {
+    static let height: CGFloat = 30
+
+    private let label = NSTextField(labelWithString: "已复制")
+    private var themeObserver: NSObjectProtocol?
+    /// 当前提示文案（宽度随之变化）
+    private(set) var message = "已复制"
+
+    /// 文字两侧的最小留白
+    private static let horizontalPadding: CGFloat = 26
+
+    static func width(for text: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
+        return max(ceil(textWidth) + horizontalPadding, 88)
+    }
+
+    var preferredSize: NSSize {
+        NSSize(width: Self.width(for: message), height: Self.height)
+    }
+
+    /// 切换提示文案并同步气泡宽度
+    func setMessage(_ text: String) {
+        guard text != message else { return }
+        message = text
+        label.stringValue = text
+        setFrameSize(preferredSize)
+        centerLabel()
+    }
+
+    /// 对应设置里的圆角档位：0 / 6 / 12
+    var cornerRadius: CGFloat = 0 {
+        didSet {
+            guard cornerRadius != oldValue else { return }
+            applyTheme()
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: NSRect(origin: .zero, size: NSSize(width: 88, height: Self.height)))
+        wantsLayer = true
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.alignment = .center
+        label.isEditable = false
+        label.isSelectable = false
+        label.isBordered = false
+        label.drawsBackground = false
+        addSubview(label)
+        // 气泡尺寸固定，文字只需在创建时算一次居中；
+        // 不能在 layout() 里改子视图 frame，否则会在布局周期触发约束更新异常。
+        centerLabel()
+        themeObserver = NotificationCenter.default.addObserver(
+            forName: NPTheme.didChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.applyTheme()
+        }
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+
+    deinit {
+        if let themeObserver { NotificationCenter.default.removeObserver(themeObserver) }
+    }
+
+    /// layer 由 AppKit 延迟创建，加入窗口后补刷一次主题色
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyTheme()
+    }
+
+    /// 文字严格居中于气泡，不依赖 NSTextField 的绘制内边距
+    private func centerLabel() {
+        label.sizeToFit()
+        label.frame = NSRect(
+            x: (bounds.width - label.frame.width) / 2,
+            y: (bounds.height - label.frame.height) / 2,
+            width: label.frame.width,
+            height: label.frame.height
+        )
+    }
+
+    func applyTheme() {
+        guard let layer else { return }
+        let palette = NPTheme.palette
+        let radius = min(cornerRadius, Self.height / 2)
+
+        // 亮色：浅灰底 + 深字；暗色：略亮于编辑器的填充 + 浅字，避免气泡融进背景
+        layer.backgroundColor = (palette.isDark ? palette.textButtonFill : palette.fieldBackground).cgColor
+        layer.borderColor = (palette.isDark ? palette.textButtonStroke : palette.fieldStroke).cgColor
+        layer.cornerRadius = radius
+        layer.borderWidth = 1
+
+        // 主题相关的轻投影，让气泡在白底 / 深底上都能浮起
+        layer.masksToBounds = false
+        layer.shadowColor = NSColor.black.cgColor
+        layer.shadowOpacity = palette.isDark ? 0.40 : 0.10
+        layer.shadowRadius = 6
+        layer.shadowOffset = NSSize(width: 0, height: -2)
+        layer.shadowPath = CGPath(roundedRect: bounds,
+                                  cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        label.textColor = palette.fieldText
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// 窗口根视图：接收从 Finder / 桌面拖入的文件，松手后逐个打开。
+/// 拖入期间显示虚线高亮框；不改变任何鼠标交互（正常转发给子视图）。
+final class NPFileDropView: NSView {
+    /// 松手后通知主窗口打开文件（已过滤掉文件夹）
+    var onDropFiles: (([URL]) -> Void)?
+
+    private let overlay = NPFileDropOverlayView()
+    /// 高亮框圆角跟随设置（无圆角 / 小圆角 / 大圆角）
+    var overlayCornerRadius: CGFloat = 6 {
+        didSet {
+            guard overlayCornerRadius != oldValue else { return }
+            overlay.cornerRadius = overlayCornerRadius
+            overlay.needsDisplay = true
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+        overlay.frame = bounds
+        overlay.autoresizingMask = [.width, .height]
+        addSubview(overlay)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+
+    /// 主题切换后刷新高亮框配色
+    func refreshOverlayTheme() { overlay.applyTheme() }
+
+    /// 编辑器文本视图上的文件拖放也复用同一张高亮框
+    func showDropOverlay() { overlay.show(in: bounds) }
+    func hideDropOverlay() { overlay.hide() }
+
+    private func fileURLs(in sender: NSDraggingInfo) -> [URL] {
+        let urls = sender.draggingPasteboard
+            .readObjects(forClasses: [NSURL.self],
+                         options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        // 文件夹不支持按文本打开，过滤掉
+        return urls.filter { !$0.hasDirectoryPath }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = fileURLs(in: sender)
+        guard !urls.isEmpty else { return [] }
+        overlay.show(in: bounds)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        overlay.hide()
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        overlay.hide()
+        let urls = fileURLs(in: sender)
+        guard !urls.isEmpty else { return false }
+        onDropFiles?(urls)
+        return true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        overlay.hide()
+    }
+}
+
+/// 拖入文件时的虚线高亮框：铺满窗口，附「松开以打开文件」提示，不拦截鼠标。
+final class NPFileDropOverlayView: NSView {
+    var cornerRadius: CGFloat = 6
+
+    private let hintLabel = NSTextField(labelWithString: "松开以打开文件")
+    private var themeObserver: NSObjectProtocol?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        isHidden = true
+        hintLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        hintLabel.alignment = .center
+        hintLabel.isEditable = false
+        hintLabel.isSelectable = false
+        hintLabel.isBordered = false
+        hintLabel.drawsBackground = false
+        addSubview(hintLabel)
+        themeObserver = NotificationCenter.default.addObserver(
+            forName: NPTheme.didChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.applyTheme()
+            self?.needsDisplay = true
+        }
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+
+    deinit {
+        if let themeObserver { NotificationCenter.default.removeObserver(themeObserver) }
+    }
+
+    func show(in bounds: NSRect) {
+        frame = bounds
+        centerHint()
+        isHidden = false
+        applyTheme()
+    }
+
+    func hide() { isHidden = true }
+
+    override func layout() {
+        super.layout()
+        centerHint()
+        applyTheme()
+    }
+
+    private func centerHint() {
+        hintLabel.sizeToFit()
+        hintLabel.frame = NSRect(
+            x: (bounds.width - hintLabel.frame.width) / 2,
+            y: (bounds.height - hintLabel.frame.height) / 2,
+            width: hintLabel.frame.width,
+            height: hintLabel.frame.height
+        )
+    }
+
+    func applyTheme() {
+        let palette = NPTheme.palette
+        // 半透明底让被拖放区域的界面隐约可见
+        layer?.backgroundColor = palette.isDark
+            ? NSColor.white.withAlphaComponent(0.05).cgColor
+            : palette.windowBackground.withAlphaComponent(0.55).cgColor
+        hintLabel.textColor = palette.tabSelectedAccent
+    }
+
+    /// 虚线边框按主题 accent 色绘制
+    override func draw(_ dirtyRect: NSRect) {
+        guard !isHidden else { return }
+        let palette = NPTheme.palette
+        let insetRect = bounds.insetBy(dx: 8, dy: 8)
+        let radius = min(max(cornerRadius, 0), min(insetRect.width, insetRect.height) / 2)
+        let path = NSBezierPath(roundedRect: insetRect, xRadius: radius, yRadius: radius)
+        path.lineWidth = 2
+        path.setLineDash([6, 4], count: 2, phase: 0)
+        palette.tabSelectedAccent.setStroke()
+        path.stroke()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
