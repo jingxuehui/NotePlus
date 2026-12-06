@@ -177,6 +177,10 @@ extension NPColorTheme {
         let activeLine = background.blended(withFraction: isDark ? 0.16 : 0.10, of: accent) ?? background
         let activeLineGutter = gutter.blended(withFraction: isDark ? 0.18 : 0.12, of: accent) ?? gutter
         let syntax = syntaxColors(forDark: isDark, accent: accent, base: base)
+        // 查找高亮跟随主题强调色：全部匹配浅染、当前匹配深染，
+        // 亮色下浅底深字、暗色下深底亮字都能保证匹配文字可读
+        let searchHighlight = background.blended(withFraction: isDark ? 0.38 : 0.30, of: accent) ?? background
+        let searchCurrent = background.blended(withFraction: isDark ? 0.90 : 0.84, of: accent) ?? background
         return EditorTheme(
             name: title,
             background: background,
@@ -189,7 +193,9 @@ extension NPColorTheme {
             gutter: gutter,
             gutterText: base.gutterText,
             activeLine: activeLine,
-            activeLineGutter: activeLineGutter
+            activeLineGutter: activeLineGutter,
+            searchHighlight: searchHighlight,
+            searchCurrent: searchCurrent
         )
     }
 

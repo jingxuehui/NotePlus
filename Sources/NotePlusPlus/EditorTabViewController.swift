@@ -638,6 +638,10 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
     func setTheme(_ theme: EditorTheme) {
         engine.theme = theme
         imageView?.applyTheme()
+        // 查找高亮的底色跟随主题：主题切换后用新主题色重刷
+        if !findBar.isHidden {
+            refreshFindHighlights()
+        }
     }
 
     /// 显示/隐藏缩进参考线

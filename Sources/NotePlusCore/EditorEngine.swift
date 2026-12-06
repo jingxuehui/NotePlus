@@ -695,7 +695,7 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         NSApp.keyWindow?.makeFirstResponder(textView)
     }
 
-    /// 查找结果高亮：全部匹配浅黄底，当前匹配更深的琥珀底。
+    /// 查找结果高亮：全部匹配与当前匹配的底色都来自编辑器主题（跟随配色主题）。
     /// 用 layout manager 的临时属性实现，不污染 textStorage 的语法高亮结果，也不进撤销栈。
     public func setSearchHighlights(_ ranges: [NSRange], current: NSRange?) {
         guard let layoutManager = textView.layoutManager else { return }
@@ -703,19 +703,12 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: total))
 
         guard !ranges.isEmpty, total > 0 else { return }
-        let dark = (theme.background.usingColorSpace(.deviceRGB)?.brightnessComponent ?? 1) < 0.5
-        let allColor = dark
-            ? NSColor(calibratedRed: 0.42, green: 0.35, blue: 0.06, alpha: 1)
-            : NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.62, alpha: 1)
-        let currentColor = dark
-            ? NSColor(calibratedRed: 0.78, green: 0.58, blue: 0.10, alpha: 1)
-            : NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.28, alpha: 1)
 
         for range in ranges where range.length > 0 && range.location != NSNotFound && NSMaxRange(range) <= total {
-            layoutManager.addTemporaryAttribute(.backgroundColor, value: allColor, forCharacterRange: range)
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: theme.searchHighlight, forCharacterRange: range)
         }
         if let current, current.length > 0, current.location != NSNotFound, NSMaxRange(current) <= total {
-            layoutManager.addTemporaryAttribute(.backgroundColor, value: currentColor, forCharacterRange: current)
+            layoutManager.addTemporaryAttribute(.backgroundColor, value: theme.searchCurrent, forCharacterRange: current)
         }
     }
 
@@ -727,36 +720,46 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
 
     public func findAll(_ query: String, options: FindOptions) -> [NSRange] {
         guard !query.isEmpty else { return [] }
-        let source = text
-        let full = NSRange(location: 0, length: source.utf16.count)
+        let source = text as NSString
+        let full = NSRange(location: 0, length: source.length)
 
         if options.contains(.regularExpression) {
             guard let regex = try? NSRegularExpression(pattern: query, options: options.nsRegularExpressionOptions) else { return [] }
-            return regex.matches(in: source, options: [], range: full).map { $0.range }
+            return regex.matches(in: text, options: [], range: full).map { $0.range }
         }
 
-        var needle = query
-        if !options.contains(.caseSensitive) {
-            needle = query.lowercased()
-        }
-        let haystack = options.contains(.caseSensitive) ? source : source.lowercased()
+        // 全程用 UTF-16 偏移：NSTextView / NSRange 按 UTF-16 计位，而 Swift String 的
+        // Character 索引遇到 emoji（代理对）会少 1，导致其后所有匹配高亮整体左移。
+        // 也不要先 lowercased 再换算索引：部分字符小写化后长度会变，同样会错位。
+        var compareOptions: NSString.CompareOptions = []
+        if !options.contains(.caseSensitive) { compareOptions.insert(.caseInsensitive) }
+
         var results: [NSRange] = []
-        var searchStart = haystack.startIndex
-        while let found = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
-            let location = haystack.distance(from: haystack.startIndex, to: found.lowerBound)
-            let length = needle.utf16.count
-            let range = NSRange(location: location, length: length)
-            if options.contains(.wholeWord) {
-                let lower = haystack.index(before: found.lowerBound)
-                let upper = haystack.index(after: found.upperBound)
-                if found.lowerBound > haystack.startIndex && haystack[lower].isLetter { searchStart = found.upperBound; continue }
-                if found.upperBound < haystack.endIndex && haystack[upper].isLetter { searchStart = found.upperBound; continue }
+        var searchRange = full
+        while searchRange.location < source.length {
+            let found = source.range(of: query, options: compareOptions, range: searchRange)
+            if found.location == NSNotFound { break }
+
+            if options.contains(.wholeWord),
+               isWordCharacter(source, at: found.location - 1) ||
+               isWordCharacter(source, at: NSMaxRange(found)) {
+                // 前后仍是字母：不算完整单词，跳过继续往后找
+            } else {
+                results.append(found)
             }
-            results.append(range)
-            searchStart = found.upperBound
-            if searchStart >= haystack.endIndex { break }
+            let next = NSMaxRange(found)
+            if next <= found.location { break }
+            searchRange = NSRange(location: next, length: source.length - next)
         }
         return results
+    }
+
+    /// 全字匹配：按 UTF-16 单元判断相邻字符是否为字母；代理对的一半不算字母。
+    private func isWordCharacter(_ source: NSString, at index: Int) -> Bool {
+        guard index >= 0, index < source.length else { return false }
+        let unit = UInt32(source.character(at: index))
+        guard let scalar = Unicode.Scalar(unit) else { return false }
+        return CharacterSet.letters.contains(scalar)
     }
 
     public func replaceAll(_ query: String, with replacement: String, options: FindOptions) -> Int {
@@ -923,6 +926,8 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
     private func applyTheme() {
         scrollView.backgroundColor = theme.background
         textView.backgroundColor = theme.background
+        // 关闭语法高亮时正文颜色走 textColor，也要跟随主题
+        textView.textColor = theme.foreground
         textView.insertionPointColor = theme.foreground
         // 给 NSTextView 设字体会重刷整篇文本属性，超大文档下会卡死主线程：
         // 字体没变时直接跳过，文档过大时只影响后续输入（不重刷已有内容）
@@ -948,9 +953,20 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         ruler.activeGutterColor = theme.activeLineGutter
         textView.activeLineColor = theme.activeLine
         ruler.needsDisplay = true
-        // 大文件的正文颜色来自可视区域的临时属性，换主题后要重新着色
-        if avoidsFullLayout {
-            refreshVisibleHighlight()
+        // 换主题后必须重新着色：小文件重刷 textStorage 的整篇属性，大文件重刷可视区域临时属性。
+        // 否则正文会留着旧主题的前景/语法色（暗色切亮色后白底浅灰字几乎看不见）。
+        if syntaxHighlightingEnabled {
+            highlightNow()
+        } else {
+            clearTemporaryHighlight()
+            if let storage = textView.textStorage, storage.length > 0 {
+                let full = NSRange(location: 0, length: storage.length)
+                isHighlighting = true
+                storage.delegate = nil
+                storage.removeAttribute(.foregroundColor, range: full)
+                storage.delegate = self
+                isHighlighting = false
+            }
         }
     }
 }

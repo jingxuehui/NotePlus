@@ -16,13 +16,19 @@ public struct EditorTheme {
     public let activeLine: NSColor
     /// 当前光标行在行号栏的底色
     public let activeLineGutter: NSColor
+    /// 查找匹配的底色（全部匹配）
+    public let searchHighlight: NSColor
+    /// 查找当前匹配的底色
+    public let searchCurrent: NSColor
 
     /// 供 App 侧按配色主题派生编辑器配色（成员合成初始化默认是 internal）
     public init(name: String, background: NSColor, foreground: NSColor,
                 keyword: NSColor, string: NSColor, comment: NSColor,
                 number: NSColor, type: NSColor,
                 gutter: NSColor, gutterText: NSColor,
-                activeLine: NSColor, activeLineGutter: NSColor) {
+                activeLine: NSColor, activeLineGutter: NSColor,
+                searchHighlight: NSColor = NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.62, alpha: 1),
+                searchCurrent: NSColor = NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.28, alpha: 1)) {
         self.name = name
         self.background = background
         self.foreground = foreground
@@ -35,6 +41,8 @@ public struct EditorTheme {
         self.gutterText = gutterText
         self.activeLine = activeLine
         self.activeLineGutter = activeLineGutter
+        self.searchHighlight = searchHighlight
+        self.searchCurrent = searchCurrent
     }
 
     public static let light = EditorTheme(
@@ -112,6 +120,11 @@ public enum SyntaxHighlighter {
         .assembly: ["mov", "add", "sub", "mul", "div", "push", "pop", "call", "ret", "jmp", "je", "jne", "jz", "jnz", "cmp", "inc", "dec", "lea", "xor", "and", "or", "not", "shl", "shr", "int", "nop"]
     ]
 
+    /// 字符串引号字符：SQL 用单引号包字符串（双引号是标识符），其余语言用双引号。
+    private static let stringQuotes: [Language: [unichar]] = [
+        .sql: [unichar(UInt8(ascii: "'"))]
+    ]
+
     private static let commentPrefixes: [Language: [String]] = [
         .swift: ["//"], .objc: ["//"], .c: ["//"], .cpp: ["//"],
         .javascript: ["//"], .typescript: ["//"], .json: ["//"],
@@ -160,7 +173,11 @@ public enum SyntaxHighlighter {
         let end = NSMaxRange(clipped)
         let backslash = unichar(UInt8(ascii: "\\"))
         let quote = unichar(UInt8(ascii: "\""))
+        let quotes = stringQuotes[language] ?? [quote]
         var buffer = [unichar]()
+
+        // 注释与字符串内部不允许被关键字/数字/类型二次着色，先记录这些保护区。
+        var protected: [NSRange] = []
 
         // 注释与字符串按行处理，避免把跨行内容误判为代码。
         var location = clipped.location
@@ -187,7 +204,9 @@ public enum SyntaxHighlighter {
                 }
             }
             if commentStart != Int.max, commentStart < stop {
-                emit(NSRange(location: commentStart, length: stop - commentStart), theme.comment)
+                let commentRange = NSRange(location: commentStart, length: stop - commentStart)
+                emit(commentRange, theme.comment)
+                protected.append(commentRange)
             }
 
             // 字符串：逐字符扫描本行，只统计双引号，遇到注释起点提前结束
@@ -203,9 +222,11 @@ public enum SyntaxHighlighter {
                 let scalar = buffer[offset]
                 if escaped { escaped = false; continue }
                 if scalar == backslash { escaped = true; continue }
-                guard scalar == quote else { continue }
+                guard quotes.contains(scalar) else { continue }
                 if inString {
-                    emit(NSRange(location: stringStart, length: position - stringStart + 1), theme.string)
+                    let stringRange = NSRange(location: stringStart, length: position - stringStart + 1)
+                    emit(stringRange, theme.string)
+                    protected.append(stringRange)
                     inString = false
                 } else {
                     stringStart = position
@@ -218,24 +239,40 @@ public enum SyntaxHighlighter {
         }
 
         // 关键字 / 数字 / 类型名。正则用缓存，滚动时反复着色不必重复编译。
+        // 保护区（注释、字符串）内部命中的一律跳过，避免后执行的规则覆盖前色。
+        func isProtected(_ range: NSRange) -> Bool {
+            protected.contains { NSIntersectionRange($0, range).length > 0 }
+        }
+
         let words = keywords[language] ?? []
         if !words.isEmpty {
             let pattern = "\\b(" + words.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|") + ")\\b"
             // SQL 关键字大小写不敏感（create / CREATE 都要高亮）
             let options: NSRegularExpression.Options = language == .sql ? [.caseInsensitive] : []
             if let regex = HighlightRegexCache.shared.regex(pattern, options: options) {
-                for match in regex.matches(in: text, range: clipped) {
+                for match in regex.matches(in: text, range: clipped) where !isProtected(match.range) {
                     emit(match.range, theme.keyword)
                 }
             }
         }
         if let numberRegex = HighlightRegexCache.shared.number {
-            for match in numberRegex.matches(in: text, range: clipped) {
+            for match in numberRegex.matches(in: text, range: clipped) where !isProtected(match.range) {
                 emit(match.range, theme.number)
             }
         }
         if let typeRegex = HighlightRegexCache.shared.typeName {
+            // SQL 关键字全大写，会被 \b[A-Z]... 的类型名正则误命中并覆盖关键字色，
+            // 这里排除关键字词表（大小写不敏感）。
+            let sqlKeywords: Set<String>? = language == .sql
+                ? Set((keywords[.sql] ?? []).map { $0.lowercased() })
+                : nil
+            let nsText = text as NSString
             for match in typeRegex.matches(in: text, range: clipped) {
+                if isProtected(match.range) { continue }
+                if let sqlKeywords,
+                   sqlKeywords.contains(nsText.substring(with: match.range).lowercased()) {
+                    continue
+                }
                 emit(match.range, theme.type)
             }
         }
