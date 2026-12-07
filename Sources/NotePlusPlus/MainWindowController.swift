@@ -945,9 +945,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         setDockPanel(kind, visible: !dockOrder.contains(kind))
     }
 
-    /// 用当前标签与文本刷新两个面板的数据
-    private func refreshDock() {
-        dock.configure(order: dockOrder, collapsed: dockCollapsed, maximized: dockMaximized)
+    /// 只刷新文档列表（标题 / 未保存标记），不重扫文档地图。
+    /// 保存、改名等只需更新列表的场景走这里，避免每次保存都逐行扫描全文。
+    private func refreshDocumentList() {
         dock.documentListView.items = tabs.map { tab in
             let doc = tab.document
             let ext: String
@@ -961,6 +961,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                                       icon: NPTabIcon.image(for: doc), isDirty: doc.isDirty)
         }
         dock.documentListView.selectedIndex = selectedIndex
+    }
+
+    /// 用当前标签与文本刷新两个面板的数据
+    private func refreshDock() {
+        dock.configure(order: dockOrder, collapsed: dockCollapsed, maximized: dockMaximized)
+        refreshDocumentList()
         guard dockOrder.contains(.outline) else { return }
         if let tab = current, !tab.isImageTab, !tab.isLoadingContent {
             let text = tab.engine.text
@@ -1161,6 +1167,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         tabStrip.items[index] = tabItem(for: tab)
         tab.refreshStatusBar()
+        // 文档列表里的标题与未保存标记跟随标签同步（保存后清除 *）
+        refreshDocumentList()
         if current === tab { window?.title = "\(tab.document.title) — NotePlus+" }
     }
 

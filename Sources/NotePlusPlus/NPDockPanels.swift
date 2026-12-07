@@ -162,10 +162,14 @@ final class NPDockPanelView: NSView {
 
 // MARK: - 文档列表
 
-/// 扩展名列宽度（分栏线到面板右边缘）；表头与行内容共用
-private let npDockExtColumnWidth: CGFloat = 100
+/// 扩展名列起点（从面板左缘算起的固定位置，表头与行内容共用）。
+/// 列按「名称 | 扩展名」从左往右固定排布，窗口变窄时右侧被裁掉，
+/// 不做右对齐式的贴边浮动，避免拖动宽度时列位来回跳。
+private let npDockExtColumnX: CGFloat = 160
 /// 两列文字距各自分栏起点的留白
 private let npDockColumnInset: CGFloat = 8
+/// 名称列起点（表头与行内容共用，从面板左缘算起）
+private let npDockNameColumnX: CGFloat = 22
 
 /// 一行文档：图标 + 名称（左）、扩展名（右列起点，靠左对齐）。
 /// 用「单列 + 单元格内分栏」实现：NSTableView 默认会自动拉伸最后一列并可能预留滚动条，
@@ -207,12 +211,17 @@ final class NPDockDocumentCellView: NSTableCellView {
     override func layout() {
         super.layout()
         let textX = extColumnX + npDockColumnInset
+        // 面板太窄放不下扩展名列时整列隐藏，避免文字画到可视区外
+        let extFits = extColumnX + 40 <= bounds.width
+        extField.isHidden = !extFits
         extField.frame = NSRect(x: textX, y: 3,
                                 width: max(bounds.width - textX - 12, 20), height: 16)
         iconView.frame = NSRect(x: 8, y: 3, width: 16, height: 16)
-        let nameX: CGFloat = 28
-        nameField.frame = NSRect(x: nameX, y: 3,
-                                 width: max(extColumnX - nameX - 6, 20), height: 16)
+        // 名称文字与表头左对齐；列放不下时名称占满整行
+        let nameWidth = extFits
+            ? max(extColumnX - npDockNameColumnX - 6, 20)
+            : max(bounds.width - npDockNameColumnX - 8, 20)
+        nameField.frame = NSRect(x: npDockNameColumnX, y: 3, width: nameWidth, height: 16)
     }
 }
 
@@ -236,6 +245,8 @@ final class NPDocumentListView: NSView, NSTableViewDataSource, NSTableViewDelega
     private let header = NSView()
     private let nameLabel = NPDockHeaderLabel()
     private let extLabel = NPDockHeaderLabel()
+    /// 表头里「名称 | 扩展名」之间的竖分隔线
+    private let columnDivider = NSView()
     private let separator = NSView()
     private let scroll = NSScrollView()
     private let tableView = NSTableView()
@@ -243,17 +254,22 @@ final class NPDocumentListView: NSView, NSTableViewDataSource, NSTableViewDelega
     private var isSyncingSelection = false
     /// 扩展名列起点，表头与每一行共用
     private var extColumnX: CGFloat = 0
+    /// 单元格相对表格左缘的内缩（AppKit 按表格样式自动加），表头据此校正
+    private var rowInset: CGFloat = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         header.wantsLayer = true
+        header.layer?.masksToBounds = true
         nameLabel.title = "名称"
-        nameLabel.font = NPUI.font(10.5, .semibold)
+        nameLabel.font = NPUI.font(13, .semibold)
         extLabel.title = "扩展名"
-        extLabel.font = NPUI.font(10.5, .semibold)
+        extLabel.font = NPUI.font(13, .semibold)
         extLabel.alignment = .left
         header.addSubview(nameLabel)
         header.addSubview(extLabel)
+        columnDivider.wantsLayer = true
+        header.addSubview(columnDivider)
         addSubview(header)
 
         separator.wantsLayer = true
@@ -263,6 +279,9 @@ final class NPDocumentListView: NSView, NSTableViewDataSource, NSTableViewDelega
         tableView.addTableColumn(column)
         tableView.headerView = nil
         tableView.rowHeight = 22
+        // plain 样式不加内缩：automatic/sourceList 会把单元格整体右移 16pt，
+        // 导致行内容和右侧表头对不齐
+        tableView.style = .fullWidth
         tableView.dataSource = self
         tableView.delegate = self
         tableView.backgroundColor = .clear
@@ -286,6 +305,7 @@ final class NPDocumentListView: NSView, NSTableViewDataSource, NSTableViewDelega
             .withAlphaComponent(palette.isDark ? 0.20 : 0.14).cgColor
         nameLabel.textColor = palette.mutedText
         extLabel.textColor = palette.mutedText
+        columnDivider.layer?.backgroundColor = palette.cardStroke.cgColor
         separator.layer?.backgroundColor = palette.cardStroke.cgColor
         tableView.backgroundColor = .clear
         scroll.backgroundColor = .clear
@@ -299,18 +319,49 @@ final class NPDocumentListView: NSView, NSTableViewDataSource, NSTableViewDelega
         let headerH: CGFloat = 22
         let separatorH: CGFloat = 1
         header.frame = NSRect(x: 0, y: bounds.height - headerH, width: bounds.width, height: headerH)
-        // 两个表头都靠各自列的左边缘对齐；同一坐标传给每一行
-        extColumnX = max(bounds.width - npDockExtColumnWidth, 60)
-        // 自定义标签按文字实际高度精确垂直居中
-        nameLabel.frame = NSRect(x: npDockColumnInset, y: 0,
-                                 width: max(extColumnX - 16, 40), height: headerH)
-        extLabel.frame = NSRect(x: extColumnX + npDockColumnInset, y: 0,
-                                width: max(bounds.width - extColumnX - 14, 40), height: headerH)
+        // 列从左往右固定排布：名称列定宽，扩展名列从固定位置开始，
+        // 窗口变窄时右侧内容被裁切，列位不做浮动
+        extColumnX = npDockExtColumnX
+        // NSTableView 会给单元格加一点左内缩（随样式而定），表头按实际单元格偏移校正，
+        // 否则表头会系统性地比行内容偏左几个点
+        if let first = tableView.view(atColumn: 0, row: 0, makeIfNecessary: false) {
+            rowInset = first.frame.minX
+        }
+        // 自定义标签按文字实际高度精确垂直居中；名称列起点与行内容共用
+        nameLabel.frame = NSRect(x: npDockNameColumnX + rowInset, y: 0,
+                                 width: max(extColumnX - npDockNameColumnX - 14, 40), height: headerH)
+        extLabel.frame = NSRect(x: extColumnX + npDockColumnInset + rowInset, y: 0,
+                                width: max(bounds.width - extColumnX - npDockColumnInset, 40), height: headerH)
+        // 列间竖分隔线（表头内），与参考样式一致；面板太窄放不下时整列隐藏
+        let extColumnFits = extColumnX + rowInset + 40 <= bounds.width
+        columnDivider.isHidden = !extColumnFits
+        extLabel.isHidden = !extColumnFits
+        columnDivider.frame = NSRect(x: extColumnX + rowInset - 4, y: (headerH - 12) / 2,
+                                     width: 1, height: 12)
         separator.frame = NSRect(x: 0, y: bounds.height - headerH - separatorH,
                                  width: bounds.width, height: separatorH)
         scroll.frame = NSRect(x: 0, y: 0, width: bounds.width,
                               height: max(bounds.height - headerH - separatorH, 0))
         column.width = max(bounds.width, 40)
+        // 表格自身宽度也要跟着面板走：NSTableView 会按内容自行撑宽，
+        // 面板拖窄后表格比可视区宽，行内容就会被裁切/错位
+        if abs(tableView.frame.width - bounds.width) > 0.5 {
+            tableView.setFrameSize(NSSize(width: bounds.width, height: tableView.frame.height))
+        }
+        // 拖动左缘分隔线 / 缩放窗口后，表头已按新宽度重排，
+        // 已有行的分栏坐标必须同步刷新，否则表头与行内容各自停在原位而错位
+        syncColumnsToRows()
+    }
+
+    /// 把当前分栏坐标推给所有已存在的行视图
+    private func syncColumnsToRows() {
+        let rows = tableView.numberOfRows
+        guard rows > 0 else { return }
+        for row in 0..<rows {
+            guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false)
+                    as? NPDockDocumentCellView else { continue }
+            if cell.extColumnX != extColumnX { cell.extColumnX = extColumnX }
+        }
     }
 
     @objc private func rowClicked() {
