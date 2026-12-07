@@ -116,10 +116,18 @@ final class NPEditorTextView: NSTextView {
         let caret = min(selectedRange().location, length)
 
         var rowRect: NSRect
-        if length == 0 || caret == length {
-            rowRect = length == 0 ? .zero : layoutManager.extraLineFragmentRect
-            if rowRect.height <= 0 {
-                rowRect = NSRect(x: 0, y: 0, width: 0, height: layoutManager.defaultLineHeight(for: font ?? .systemFont(ofSize: 13)))
+        if length == 0 {
+            rowRect = .zero
+        } else if caret == length {
+            // 光标在文档末尾：只有文本以换行结尾时 extraLineFragmentRect 才有效
+            //（此时光标在末尾的空行上）；文本不以换行结尾时它高度为 0，
+            // 直接取最后一个字符所在的行片段，否则会退回 y=0 把第一行高亮
+            let extra = layoutManager.extraLineFragmentRect
+            if extra.height > 0 {
+                rowRect = extra
+            } else {
+                let glyph = layoutManager.glyphIndexForCharacter(at: length - 1)
+                rowRect = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
             }
         } else {
             let glyph = layoutManager.glyphIndexForCharacter(at: caret)
