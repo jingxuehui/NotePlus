@@ -114,9 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let view = NSMenuItem()
         let viewMenu = NSMenu(title: "视图")
-        // Cmd+M 与系统的「最小化」冲突，文档地图改用 Cmd+Shift+M
         viewMenu.addItem(withTitle: "资源管理器", action: #selector(toggleExplorerDoc), keyEquivalent: "E").target = self
-        viewMenu.addItem(withTitle: "文档地图", action: #selector(toggleMap), keyEquivalent: "M").target = self
         let themeMenu = NSMenu(title: "主题")
         for mode in NPThemeMode.allCases {
             let item = themeMenu.addItem(withTitle: mode.title, action: #selector(setThemeModeFromMenu(_:)), keyEquivalent: "")
@@ -203,7 +201,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func sortLines() { frontWindow?.sortSelectedLines() }
     @objc private func indentLines() { frontWindow?.indentSelectedLines() }
     @objc private func bookmark() { frontWindow?.toggleBookmark() }
-    @objc private func toggleMap() { frontWindow?.toggleDocumentMap() }
     @objc private func toggleExplorerDoc() { frontWindow?.toggleExplorer() }
     @objc private func toggleIndentGuides() { frontWindow?.toggleIndentGuides() }
     @objc private func setThemeModeFromMenu(_ sender: NSMenuItem) {

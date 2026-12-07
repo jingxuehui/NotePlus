@@ -10,6 +10,8 @@ final class NPSidebarResizer: NSView {
     var onResizeEnd: (() -> Void)?
     /// 拖拽起始时的侧栏宽度
     var currentWidth: CGFloat = 230
+    /// 位移方向系数：侧栏在左侧拖右变宽 (+1)；停靠区在右侧拖左变宽 (-1)
+    var deltaSign: CGFloat = 1
 
     private var startWidth: CGFloat = 0
     private var startX: CGFloat = 0
@@ -61,7 +63,7 @@ final class NPSidebarResizer: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         // 用窗口坐标算位移：本视图自身会随宽度变化而移动，视图内坐标会漂移
-        onResize?(startWidth + (event.locationInWindow.x - startX))
+        onResize?(startWidth + deltaSign * (event.locationInWindow.x - startX))
     }
 
     override func mouseUp(with event: NSEvent) {

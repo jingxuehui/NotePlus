@@ -36,8 +36,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var quitOnClose: Bool
     /// 编辑器自动换行
     private var editorWrap: Bool
-    /// 文档地图侧边栏全局显示
-    private var showDocumentMap: Bool
     /// 字体平滑（当前仅记录偏好）
     private var fontSmooth: Bool
     /// 编辑过程中的防抖会话保存任务
@@ -64,12 +62,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var showExplorer = false
     /// 侧栏宽度（可拖拽调整，180–480，持久化到会话）
     private var explorerWidth: CGFloat = 230
+    /// 右侧停靠区宽度（拖左缘分隔线调整）
+    private var dockPanelWidth: CGFloat = 250
     /// 标签栏多行平铺（否则单行横向滚动）
     private var tabWrap = false
     /// 侧栏与编辑区之间的宽度拖拽条
     private let sidebarResizer = NPSidebarResizer()
     private let sidebarMinWidth: CGFloat = 180
     private let sidebarMaxWidth: CGFloat = 480
+
+    /// 右侧停靠区：文档列表 / 文档结构图
+    private let dock = NPDockContainerView()
+    /// 面板打开顺序（数组顺序 = 从上到下），先点开的在上
+    private var dockOrder: [NPDockPanelKind] = []
+    private var dockCollapsed: Set<NPDockPanelKind> = []
+    private var dockMaximized: NPDockPanelKind?
+    /// 编辑时防抖刷新停靠面板数据
+    private var dockRefreshWorkItem: DispatchWorkItem?
 
     init() {
         let session = SessionStore.shared
@@ -81,7 +90,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.cardRadius = CGFloat(session.cornerRadius)
         self.quitOnClose = session.quitOnClose
         self.editorWrap = session.editorWrap
-        self.showDocumentMap = session.showDocumentMap
         self.fontSmooth = session.fontSmooth
         // 恢复配色主题 / 界面缩放 / 界面字体 / 界面语言（不广播，buildUI 完成后统一刷新）
         NPTheme.applyColorTheme(session.colorTheme, notify: false)
@@ -90,6 +98,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         showExplorer = session.showExplorer
         explorerWidth = CGFloat(session.explorerWidth)
         tabWrap = session.tabWrap
+        // 右侧停靠面板按上次会话的打开顺序恢复
+        dockOrder = session.dockPanels.split(separator: ",").compactMap { NPDockPanelKind(rawValue: String($0)) }
+        dockPanelWidth = CGFloat(session.dockWidth)
         // 资源管理器文件夹必须在 buildUI / restoreSession 之前取出来：
         // 这期间可能触发 persistSession()，会把 explorerPath 覆盖成空
         let savedExplorerPaths = session.explorerPath
@@ -184,6 +195,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         menuBar.menus = makeMenus()
         toolBar.target = self
         toolBar.items = makeToolItems()
+
+        // 右侧停靠区挂在编辑卡片内、工具栏下方
+        editorCard.addSubview(dock)
+        dock.isHidden = dockOrder.isEmpty
+        configureDockCallbacks()
+        refreshDock()
 
         tabStrip.singleRowHeight = tabHeight
         tabStrip.wrapsRows = tabWrap
@@ -300,16 +317,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         applyShadow(statusShadow)
         applyShadow(explorerShadow)
 
+        // 右侧停靠区：宽度来自用户拖拽（160–480），并给编辑区至少留 260pt
+        let dockWidth = dockOrder.isEmpty
+            ? 0
+            : min(max(dockPanelWidth, 160), max(min(480, cardWidth - 260), 160))
+        let mainWidth = max(cardWidth - dockWidth, 0)
         let toolY = max(cardHeight - toolHeight, 0)
         // 多行平铺时标签栏按需变高（最多 6 行），编辑器相应让出高度；至少给编辑器留 60pt
-        let wrappedHeight = tabStrip.preferredHeight(forWidth: cardWidth) ?? tabHeight
+        let wrappedHeight = tabStrip.preferredHeight(forWidth: mainWidth) ?? tabHeight
         let tabsHeight = tabWrap
             ? max(min(wrappedHeight, toolY - 60), min(tabHeight, max(toolY, 0)))
             : tabHeight
         let tabY = max(toolY - tabsHeight, 0)
         toolBar.frame = NSRect(x: 0, y: toolY, width: cardWidth, height: min(toolHeight, cardHeight))
-        tabStrip.frame = NSRect(x: 0, y: tabY, width: cardWidth, height: min(tabsHeight, max(toolY, 0)))
-        container.frame = NSRect(x: 0, y: 0, width: cardWidth, height: tabY)
+        tabStrip.frame = NSRect(x: 0, y: tabY, width: mainWidth, height: min(tabsHeight, max(toolY, 0)))
+        container.frame = NSRect(x: 0, y: 0, width: mainWidth, height: tabY)
+        dock.isHidden = dockOrder.isEmpty
+        dock.currentWidth = dockWidth
+        dock.frame = NSRect(x: mainWidth, y: 0, width: dockWidth, height: toolY)
 
         menuBar.relayout()
         toolBar.relayout()
@@ -381,9 +406,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func bindTabCallbacks(_ controller: EditorTabViewController) {
         controller.onTitleChange = { [weak self] tab in
             self?.updateTitle(for: tab)
+            self?.scheduleDockRefresh()
         }
         controller.onContentChange = { [weak self] _ in
             self?.schedulePersist()
+            self?.scheduleDockRefresh()
         }
         controller.onStatusChange = { [weak self] tab in
             guard let self, self.current === tab else { return }
@@ -414,6 +441,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         controller.view.autoresizingMask = [.width, .height]
         container.addSubview(controller.view)
         tabs.append(controller)
+        scheduleDockRefresh()
         return controller
     }
 
@@ -439,6 +467,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         // 记住当前选中的标签（恢复会话时定位到同一个标签）
         if !isRestoringSession { schedulePersist() }
+        refreshDock()
     }
 
     /// 用当前标签的数据刷新底部状态栏
@@ -848,9 +877,115 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// 增加选中行的缩进
     func indentSelectedLines() { current?.indentSelectedLines() }
 
-    func toggleDocumentMap() {
-        guard let tab = current else { return }
-        tab.isMapVisible.toggle()
+    // MARK: - 右侧停靠面板（文档列表 / 文档结构图）
+
+    private func configureDockCallbacks() {
+        dock.documentListView.onSelect = { [weak self] index in
+            guard let self, index != self.selectedIndex else { return }
+            self.select(index: index)
+        }
+        dock.outlineView.onSelect = { [weak self] line in
+            guard let self, let tab = self.current, !tab.isImageTab else { return }
+            // scrollToLine 内部已定位光标并获取焦点
+            tab.engine.scrollToLine(line)
+        }
+        dock.onClose = { [weak self] kind in
+            self?.setDockPanel(kind, visible: false)
+        }
+        dock.onCollapse = { [weak self] kind in
+            guard let self else { return }
+            if self.dockCollapsed.contains(kind) {
+                self.dockCollapsed.remove(kind)
+            } else {
+                self.dockCollapsed.insert(kind)
+            }
+            self.dock.configure(order: self.dockOrder, collapsed: self.dockCollapsed, maximized: self.dockMaximized)
+        }
+        dock.onMaximize = { [weak self] kind in
+            guard let self else { return }
+            self.dockMaximized = self.dockMaximized == kind ? nil : kind
+            self.dock.configure(order: self.dockOrder, collapsed: self.dockCollapsed, maximized: self.dockMaximized)
+        }
+        dock.onResize = { [weak self] width in self?.setDockPanelWidth(width) }
+        dock.onResizeEnd = { [weak self] in self?.persistSession() }
+    }
+
+    /// 拖动停靠区左缘分隔线调整宽度：160–480，且至少给编辑区留 260pt
+    private func setDockPanelWidth(_ width: CGFloat) {
+        guard let content = window?.contentView else { return }
+        let cardWidth = editorCard.bounds.width
+        let upper = max(min(480, cardWidth - 260), 160)
+        let clamped = min(max(width, 160), upper)
+        guard abs(clamped - dockPanelWidth) > 0.5 else { return }
+        dockPanelWidth = clamped
+        layoutChrome(in: content.bounds)
+    }
+
+    /// 打开时追加到末尾（排在上一个打开的下面），关闭时移除；
+    /// 因此「先点文档列表 → 列表在上；先点文档结构图 → 结构图在上」。
+    private func setDockPanel(_ kind: NPDockPanelKind, visible: Bool) {
+        if visible {
+            guard !dockOrder.contains(kind) else { return }
+            dockOrder.append(kind)
+            dockMaximized = nil
+        } else {
+            guard dockOrder.contains(kind) else { return }
+            dockOrder.removeAll { $0 == kind }
+            dockCollapsed.remove(kind)
+            if dockMaximized == kind { dockMaximized = nil }
+        }
+        refreshDock()
+        toolBar.items = makeToolItems()
+        menuBar.menus = makeMenus()
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+        persistSession()
+    }
+
+    private func toggleDockPanel(_ kind: NPDockPanelKind) {
+        setDockPanel(kind, visible: !dockOrder.contains(kind))
+    }
+
+    /// 用当前标签与文本刷新两个面板的数据
+    private func refreshDock() {
+        dock.configure(order: dockOrder, collapsed: dockCollapsed, maximized: dockMaximized)
+        dock.documentListView.items = tabs.map { tab in
+            let doc = tab.document
+            let ext: String
+            if let pathExt = doc.fileURL?.pathExtension, !pathExt.isEmpty {
+                ext = pathExt
+            } else {
+                let parts = doc.displayName.split(separator: ".").map(String.init)
+                ext = parts.count > 1 ? (parts.last ?? "") : ""
+            }
+            return NPDockDocumentItem(name: doc.title, ext: ext,
+                                      icon: NPTabIcon.image(for: doc), isDirty: doc.isDirty)
+        }
+        dock.documentListView.selectedIndex = selectedIndex
+        guard dockOrder.contains(.outline) else { return }
+        if let tab = current, !tab.isImageTab, !tab.isLoadingContent {
+            let text = tab.engine.text
+            if tab.isLargeFile {
+                // 大文件整篇逐行扫会卡死，只扫开头约 1 MB（按行边界截断），地图照样有结构
+                let ns = text as NSString
+                let limit = min(ns.length, 1 << 20)
+                let cut = ns.lineRange(for: NSRange(location: 0, length: limit)).upperBound
+                dock.outlineView.update(text: ns.substring(with: NSRange(location: 0, length: cut)),
+                                        language: tab.document.language)
+            } else {
+                dock.outlineView.update(text: text, language: tab.document.language)
+            }
+        } else {
+            dock.outlineView.update(text: "", language: .plainText)
+        }
+    }
+
+    /// 编辑时防抖刷新，避免每次按键都逐行扫描全文
+    private func scheduleDockRefresh() {
+        guard !dockOrder.isEmpty else { return }
+        dockRefreshWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.refreshDock() }
+        dockRefreshWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
     }
 
     /// 标题栏主题按钮：点击按「亮 → 暗 → 跟随系统」循环切换
@@ -879,6 +1014,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         applyCardStyle()
         copiedToast.applyTheme()
+        dock.applyTheme()
         let editorTheme = theme
         for tab in tabs { tab.setTheme(editorTheme) }
         menuBar.menus = makeMenus()
@@ -900,12 +1036,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         setEditorWrap(!editorWrap)
     }
 
-    /// 把编辑器全局设置（换行 / 文档地图）应用到所有标签
+    /// 把编辑器全局设置（换行）应用到所有标签
     private func applyEditorGlobals() {
         for tab in tabs where !tab.isImageTab {
             // 大文件同样按全局设置折行（排版是惰性的，不会因此卡顿）
             tab.engine.wrapsText = editorWrap
-            tab.isMapVisible = tab.isLargeFile ? false : showDocumentMap
         }
     }
 
@@ -929,13 +1064,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         // 工具栏开关高亮与菜单勾选同步
         toolBar.items = makeToolItems()
         menuBar.menus = makeMenus()
-        persistSession()
-    }
-
-    func setDocumentMapVisible(_ on: Bool) {
-        guard on != showDocumentMap else { return }
-        showDocumentMap = on
-        for tab in tabs { tab.isMapVisible = on }
         persistSession()
     }
 
@@ -1257,7 +1385,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             cornerRadius: Double(cardRadius),
             quitOnClose: quitOnClose,
             editorWrap: editorWrap,
-            showDocumentMap: showDocumentMap,
             fontSmooth: fontSmooth,
             colorTheme: NPTheme.colorTheme.id,
             uiScale: Double(NPUI.scale),
@@ -1267,6 +1394,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             showExplorer: showExplorer,
             explorerWidth: Double(explorerWidth),
             tabWrap: tabWrap,
+            dockPanels: dockOrder.map(\.rawValue).joined(separator: ","),
+            dockWidth: Double(dockPanelWidth),
             windowFrame: frame
         )
     }
@@ -1315,7 +1444,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             NPToolBarView.Item("arrow.up.arrow.down", "行排序", #selector(menuSortLines), separated: true),
             NPToolBarView.Item("increase.indent", "显示缩进参考线", #selector(menuIndentGuides), active: indentGuides),
             NPToolBarView.Item("arrow.turn.down.left", "自动换行", #selector(menuToggleEditorWrap), active: editorWrap),
-            NPToolBarView.Item("sidebar.left", "文档地图 (Cmd+Shift+M)", #selector(menuMap), separated: true),
+            NPToolBarView.Item("list.bullet.rectangle", "文档列表", #selector(menuDockDocumentList), active: dockOrder.contains(.documentList)),
+            NPToolBarView.Item("list.bullet.indent", "文档地图", #selector(menuDockOutline), active: dockOrder.contains(.outline)),
             NPToolBarView.Item("bookmark", "书签 (Cmd+B)", #selector(menuBookmark))
         ]
     }
@@ -1358,7 +1488,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         search.addItem(menuItem("查找", action: #selector(menuFind), key: "f", target: self))
         search.addItem(menuItem("查找下一个", action: #selector(menuFindNext), key: "", target: self))
         search.addItem(NSMenuItem.separator())
-        search.addItem(menuItem("文档地图", action: #selector(menuMap), key: "M", target: self))
 
         // 主题子菜单：亮 / 暗 / 跟随系统
         let themeMenu = NSMenu(title: "主题")
@@ -1374,7 +1503,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let view = NSMenu(title: "视图")
         view.addItem(explorerItem)
-        view.addItem(menuItem("文档地图", action: #selector(menuMap), key: "M", target: self))
+        let listItem = menuItem("文档列表", action: #selector(menuDockDocumentList), target: self)
+        listItem.state = dockOrder.contains(.documentList) ? .on : .off
+        view.addItem(listItem)
+        let outlineItem = menuItem("文档地图", action: #selector(menuDockOutline), target: self)
+        outlineItem.state = dockOrder.contains(.outline) ? .on : .off
+        view.addItem(outlineItem)
         let themeItem = menuItem("主题", key: "t")
         themeItem.submenu = themeMenu
         view.addItem(themeItem)
@@ -1477,7 +1611,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc private func menuToggleEditorWrap() { toggleEditorWrap() }
     @objc private func menuFindNext() { current?.findNext() }
     @objc private func menuBookmark() { toggleBookmark() }
-    @objc private func menuMap() { toggleDocumentMap() }
+    @objc private func menuDockDocumentList() { toggleDockPanel(.documentList) }
+    @objc private func menuDockOutline() { toggleDockPanel(.outline) }
     @objc private func menuThemeMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let mode = NPThemeMode(rawValue: raw) else { return }
         setThemeMode(mode)
@@ -1543,7 +1678,6 @@ extension MainWindowController: NPSettingsCoordinator {
     var cardCornerRadius: CGFloat { cardRadius }
     var quitOnCloseEnabled: Bool { quitOnClose }
     var editorWraps: Bool { editorWrap }
-    var showsDocumentMap: Bool { showDocumentMap }
     var showsIndentGuides: Bool { indentGuides }
     var fontSmoothEnabled: Bool { fontSmooth }
     var tabWrapEnabled: Bool { tabWrap }
@@ -1557,7 +1691,6 @@ extension MainWindowController: NPSettingsCoordinator {
     func settingsSetCornerRadius(_ radius: CGFloat) { setCardCornerRadius(radius) }
     func settingsSetQuitOnClose(_ on: Bool) { setQuitOnClose(on) }
     func settingsSetEditorWrap(_ on: Bool) { setEditorWrap(on) }
-    func settingsSetDocumentMap(_ on: Bool) { setDocumentMapVisible(on) }
     func settingsSetIndentGuides(_ on: Bool) { setIndentGuides(on) }
     func settingsSetFontSmooth(_ on: Bool) { setFontSmooth(on) }
     func settingsSetTabWrap(_ on: Bool) { setTabWrap(on) }

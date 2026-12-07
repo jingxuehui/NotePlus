@@ -66,8 +66,6 @@ public struct SessionSnapshot: Codable {
     public var quitOnClose: Bool?
     /// 编辑器自动换行（缺省 true）
     public var editorWrap: Bool?
-    /// 文档地图侧边栏全局显示（缺省 false）
-    public var showDocumentMap: Bool?
     /// 字体平滑（缺省 true；当前仅记录偏好）
     public var fontSmooth: Bool?
     /// 配色主题 id（NPColorTheme.id，缺省 jetbrains）
@@ -86,10 +84,14 @@ public struct SessionSnapshot: Codable {
     public var explorerWidth: Double?
     /// 标签栏多行平铺（缺省 false = 单行横向滚动）
     public var tabWrap: Bool?
+    /// 右侧停靠面板打开顺序（逗号分隔的 NPDockPanelKind.rawValue，缺省为空 = 都关闭）
+    public var dockPanels: String?
+    /// 右侧停靠区宽度（160–480，缺省 250）
+    public var dockWidth: Double?
     /// 窗口位置与大小 [x, y, width, height]
     public var windowFrame: [Double]?
 
-    public init(records: [SessionRecord] = [], activeIndex: Int = 0, themeName: String = "浅色", fontSize: Double = 13, tabWidth: Int = 4, indentGuides: Bool? = true, appearanceMode: String? = "system", cornerRadius: Double? = 6, quitOnClose: Bool? = true, editorWrap: Bool? = true, showDocumentMap: Bool? = false, fontSmooth: Bool? = true, colorTheme: String? = nil, uiScale: Double? = nil, uiFontName: String? = nil, language: String? = nil, windowFrame: [Double]? = nil) {
+    public init(records: [SessionRecord] = [], activeIndex: Int = 0, themeName: String = "浅色", fontSize: Double = 13, tabWidth: Int = 4, indentGuides: Bool? = true, appearanceMode: String? = "system", cornerRadius: Double? = 6, quitOnClose: Bool? = true, editorWrap: Bool? = true, fontSmooth: Bool? = true, colorTheme: String? = nil, uiScale: Double? = nil, uiFontName: String? = nil, language: String? = nil, windowFrame: [Double]? = nil) {
         self.records = records
         self.activeIndex = activeIndex
         self.themeName = themeName
@@ -100,7 +102,6 @@ public struct SessionSnapshot: Codable {
         self.cornerRadius = cornerRadius
         self.quitOnClose = quitOnClose
         self.editorWrap = editorWrap
-        self.showDocumentMap = showDocumentMap
         self.fontSmooth = fontSmooth
         self.colorTheme = colorTheme
         self.uiScale = uiScale
@@ -144,12 +145,13 @@ public final class SessionStore {
     }
     public var quitOnClose: Bool { snapshot.quitOnClose ?? true }
     public var editorWrap: Bool { snapshot.editorWrap ?? true }
-    public var showDocumentMap: Bool { snapshot.showDocumentMap ?? false }
     public var fontSmooth: Bool { snapshot.fontSmooth ?? true }
     public var explorerPath: String? { snapshot.explorerPath }
     public var showExplorer: Bool { snapshot.showExplorer ?? false }
     public var explorerWidth: Double { min(max(snapshot.explorerWidth ?? 230, 180), 480) }
     public var tabWrap: Bool { snapshot.tabWrap ?? false }
+    public var dockPanels: String { snapshot.dockPanels ?? "" }
+    public var dockWidth: Double { min(max(snapshot.dockWidth ?? 250, 160), 480) }
     public var colorTheme: String { snapshot.colorTheme ?? "jetbrains" }
     public var uiScale: Double { min(max(snapshot.uiScale ?? 1.0, 0.75), 1.75) }
     public var uiFontName: String? {
@@ -159,7 +161,7 @@ public final class SessionStore {
     public var language: String { snapshot.language ?? "zh-CN" }
     public var windowFrame: [Double]? { snapshot.windowFrame }
 
-    public func update(records: [SessionRecord], activeIndex: Int, themeName: String, fontSize: Double, tabWidth: Int, indentGuides: Bool = true, appearanceMode: String = "system", cornerRadius: Double? = nil, quitOnClose: Bool? = nil, editorWrap: Bool? = nil, showDocumentMap: Bool? = nil, fontSmooth: Bool? = nil, colorTheme: String? = nil, uiScale: Double? = nil, uiFontName: String? = nil, language: String? = nil, explorerPath: String? = nil, showExplorer: Bool? = nil, explorerWidth: Double? = nil, tabWrap: Bool? = nil, windowFrame: [Double]? = nil) {
+    public func update(records: [SessionRecord], activeIndex: Int, themeName: String, fontSize: Double, tabWidth: Int, indentGuides: Bool = true, appearanceMode: String = "system", cornerRadius: Double? = nil, quitOnClose: Bool? = nil, editorWrap: Bool? = nil, fontSmooth: Bool? = nil, colorTheme: String? = nil, uiScale: Double? = nil, uiFontName: String? = nil, language: String? = nil, explorerPath: String? = nil, showExplorer: Bool? = nil, explorerWidth: Double? = nil, tabWrap: Bool? = nil, dockPanels: String? = nil, dockWidth: Double? = nil, windowFrame: [Double]? = nil) {
         snapshot.records = records
         snapshot.activeIndex = min(max(activeIndex, 0), max(records.count - 1, 0))
         snapshot.themeName = themeName
@@ -171,7 +173,6 @@ public final class SessionStore {
         snapshot.cornerRadius = cornerRadius ?? snapshot.cornerRadius
         snapshot.quitOnClose = quitOnClose ?? snapshot.quitOnClose
         snapshot.editorWrap = editorWrap ?? snapshot.editorWrap
-        snapshot.showDocumentMap = showDocumentMap ?? snapshot.showDocumentMap
         snapshot.fontSmooth = fontSmooth ?? snapshot.fontSmooth
         // 传 nil 时保留旧值（配色主题 / 缩放 / 字体 / 语言）
         snapshot.colorTheme = colorTheme ?? snapshot.colorTheme
@@ -182,6 +183,8 @@ public final class SessionStore {
         snapshot.showExplorer = showExplorer ?? snapshot.showExplorer
         snapshot.explorerWidth = explorerWidth ?? snapshot.explorerWidth
         snapshot.tabWrap = tabWrap ?? snapshot.tabWrap
+        snapshot.dockPanels = dockPanels ?? snapshot.dockPanels
+        snapshot.dockWidth = dockWidth ?? snapshot.dockWidth
         // 传 nil 时保留上次记录的窗口尺寸（例如全屏状态下不覆盖普通窗口 frame）
         snapshot.windowFrame = windowFrame ?? snapshot.windowFrame
         flush()

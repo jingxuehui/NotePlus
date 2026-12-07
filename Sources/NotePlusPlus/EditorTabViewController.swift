@@ -1,7 +1,7 @@
 import AppKit
 import NotePlusCore
 
-final class EditorTabViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+final class EditorTabViewController: NSViewController {
     let engine: NativeTextEditorEngine
     var document: EditorDocument
     var onDirtyChange: ((EditorTabViewController) -> Void)?
@@ -20,7 +20,7 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
     var isImageTab: Bool { imageDocument != nil }
 
     /// 大文件模式：只改变排版与高亮的实现方式（按可视区域惰性排版 + 着色），
-    /// 语法高亮、自动换行、编辑能力全部保留；文档地图与全文统计仍然跳过。
+    /// 语法高亮、自动换行、编辑能力全部保留；全文统计仍然跳过。
     private(set) var isLargeFile = false
 
     /// 大文件异步加载中（后台解码文本期间为 true）
@@ -36,9 +36,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
 
     private let splitView = NSSplitView()
     private let findBar = FindBarView()
-    private let mapTableView = NSTableView()
-    private let mapContainer = NSView()
-    private var mapEntries: [MapEntry] = []
     private var statusLine = 1
     private var statusColumn = 1
     private var cachedLineCount = 1
@@ -47,15 +44,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
     private var findIndex = 0
     /// 文档在查找栏打开期间被编辑过：匹配结果已过期，回车/上下切换前需重新搜索
     private var findResultsDirty = false
-
-    /// 文档地图当前是否展开（NSSplitView 把子视图压到 0 宽时不会标记 collapsed，故用显式状态）
-    private var mapExpanded = false
-    private let mapWidth: CGFloat = 240
-
-    var isMapVisible: Bool {
-        get { mapExpanded }
-        set { setMapVisible(newValue) }
-    }
 
     init(document: EditorDocument, text: String, theme: EditorTheme, fontSize: Double, tabWidth: Int, isLargeFile: Bool = false) {
         self.document = document
@@ -117,7 +105,7 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
         root.autoresizingMask = [.width, .height]
         view = root
 
-        // 图片标签：只放只读预览视图，不创建编辑器/查找栏/文档地图
+        // 图片标签：只放只读预览视图，不创建编辑器/查找栏
         if let imageDocument {
             let viewer = NPImageView(document: imageDocument)
             viewer.frame = root.bounds
@@ -133,8 +121,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
         splitView.autoresizingMask = [.width, .height]
         splitView.frame = NSRect(x: 0, y: 24, width: 900, height: 532)
         splitView.addArrangedSubview(engine.view)
-        splitView.addArrangedSubview(mapContainer)
-        splitView.setPosition(900, ofDividerAt: 0)
         root.addSubview(splitView)
 
         findBar.autoresizingMask = [.minXMargin, .minYMargin]
@@ -152,7 +138,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
         }
         root.addSubview(findBar)
 
-        configureMap()
         layout(root: root)
 
         engine.onTextChange = { [weak self] text in
@@ -166,7 +151,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
             }
             self.refreshStatistics()
             self.updateStatus()
-            self.refreshMap()
             self.onContentChange?(self)
             // 文本变化后旧的匹配位置已失效，先清掉高亮，下次查找时重建
             if !self.findBar.isHidden {
@@ -189,7 +173,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
             self.updateStatus()
         }
         refreshStatistics()
-        if !isLargeFile { refreshMap() }
         updateStatus()
     }
 
@@ -257,7 +240,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
         }
         restoreCursor(line: document.cursorLine, column: document.cursorColumn)
         refreshStatistics()
-        if !self.isLargeFile { refreshMap() }
         onTitleChange?(self)
         updateStatus()
         view.needsDisplay = true
@@ -279,78 +261,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
         layout(root: view)
         // 换行模式下宽度变化需要重新折算文本高度（否则尾部内容滚不到）
         engine.refitWrappedLayoutIfNeeded()
-    }
-
-    private func configureMap() {
-        mapContainer.autoresizingMask = [.height]
-
-        let scroll = NSScrollView(frame: mapContainer.bounds)
-        scroll.hasVerticalScroller = true
-        scroll.autoresizingMask = [.width, .height]
-        scroll.documentView = mapTableView
-
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("symbol"))
-        column.title = "文档地图"
-        column.width = 260
-        mapTableView.addTableColumn(column)
-        mapTableView.headerView = nil
-        mapTableView.rowHeight = 22
-        mapTableView.dataSource = self
-        mapTableView.delegate = self
-        mapTableView.target = self
-        mapTableView.doubleAction = #selector(jumpToSelectedSymbol)
-        mapTableView.autoresizingMask = [.width]
-        mapContainer.addSubview(scroll)
-        setMapVisible(false)
-    }
-
-    private func setMapVisible(_ visible: Bool) {
-        let width = splitView.frame.width
-        // 展开需要给编辑器留出最小宽度，窗口过窄时保持收起
-        let expanded = visible && width > mapWidth + 160
-        mapExpanded = expanded
-        guard width > 0 else { return }
-        splitView.setPosition(expanded ? width - mapWidth : width, ofDividerAt: 0)
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { mapEntries.count }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let id = NSUserInterfaceItemIdentifier("MapCell")
-        let cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView
-            ?? NSTableCellView()
-        cell.identifier = id
-        let label: NSTextField
-        if let existing = cell.textField {
-            label = existing
-        } else {
-            label = NSTextField(labelWithString: "")
-            cell.addSubview(label)
-            label.autoresizingMask = [.width, .height]
-            label.frame = cell.bounds
-            cell.textField = label
-        }
-        label.stringValue = "\(mapEntries[row].line)  \(mapEntries[row].title)"
-        label.font = .systemFont(ofSize: 12)
-        return cell
-    }
-
-    @objc private func jumpToSelectedSymbol() {
-        let row = mapTableView.selectedRow
-        guard row >= 0, row < mapEntries.count else { return }
-        engine.scrollToLine(mapEntries[row].line)
-        engine.focus()
-    }
-
-    private func refreshMap() {
-        // 大文件不扫描符号，文档地图保持为空
-        guard !isLargeFile else {
-            mapEntries = []
-            mapTableView.reloadData()
-            return
-        }
-        mapEntries = DocumentMap.entries(in: engine.text, language: document.language)
-        mapTableView.reloadData()
     }
 
     /// 状态栏展示所需的数据快照
@@ -654,8 +564,6 @@ final class EditorTabViewController: NSViewController, NSTableViewDataSource, NS
         guard !isImageTab else { return }
         document.language = language
         engine.language = language
-        // 大文件不扫符号表，文档地图保持为空
-        if !isLargeFile { refreshMap() }
         updateStatus()
         onTitleChange?(self)
     }

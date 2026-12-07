@@ -7,7 +7,6 @@ protocol NPSettingsCoordinator: AnyObject {
     var cardCornerRadius: CGFloat { get }
     var quitOnCloseEnabled: Bool { get }
     var editorWraps: Bool { get }
-    var showsDocumentMap: Bool { get }
     var showsIndentGuides: Bool { get }
     var fontSmoothEnabled: Bool { get }
     /// 标签栏是否多行平铺（false = 单行横向滚动）
@@ -21,7 +20,6 @@ protocol NPSettingsCoordinator: AnyObject {
     func settingsSetCornerRadius(_ radius: CGFloat)
     func settingsSetQuitOnClose(_ on: Bool)
     func settingsSetEditorWrap(_ on: Bool)
-    func settingsSetDocumentMap(_ on: Bool)
     func settingsSetIndentGuides(_ on: Bool)
     func settingsSetFontSmooth(_ on: Bool)
     func settingsSetTabWrap(_ on: Bool)

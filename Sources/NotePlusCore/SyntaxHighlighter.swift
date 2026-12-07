@@ -345,7 +345,9 @@ public enum DocumentMap {
         .scala: "(class|object|trait|def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
         .groovy: "(class|interface|trait|def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
         .powershell: "^\\s*(function|filter)\\s+([A-Za-z_][A-Za-z0-9_-]*)",
-        .makefile: "^[A-Za-z0-9_.-]+\\s*:"
+        .makefile: "^[A-Za-z0-9_.-]+\\s*:",
+        // JSON：取「键名: 后面跟对象/数组」的行作为结构节点，普通键值对不进地图
+        .json: "^\\s*\"[^\"]+\"\\s*:\\s*[\\[{]"
     ]
 
     public static func entries(in text: String, language: Language) -> [MapEntry] {
@@ -353,19 +355,26 @@ public enum DocumentMap {
               let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else {
             return []
         }
+        // 用 NSString 的行枚举逐行推进：Swift String 索引每行都要重新解析 UTF-8，
+        // 大文件上慢一个数量级
+        let ns = text as NSString
         var result: [MapEntry] = []
         var line = 1
-        var index = text.startIndex
-        while index < text.endIndex {
-            let next = text[index...].firstIndex(of: "\n") ?? text.endIndex
-            let raw = String(text[index..<next])
-            let trimmed = raw.trimmingCharacters(in: .whitespaces)
-            let range = NSRange(trimmed.startIndex..., in: trimmed)
-            if let match = regex.firstMatch(in: trimmed, range: range), let r = Range(match.range, in: trimmed) {
+        var location = 0
+        let length = ns.length
+        while location < length {
+            let lineRange = ns.lineRange(for: NSRange(location: location, length: 0))
+            guard lineRange.length > 0 else { break }
+            let raw = ns.substring(with: lineRange)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty,
+               let match = regex.firstMatch(in: trimmed, options: [],
+                                            range: NSRange(location: 0, length: (trimmed as NSString).length)),
+               let r = Range(match.range, in: trimmed) {
                 result.append(MapEntry(title: String(trimmed[r]), line: line))
             }
             line += 1
-            index = next < text.endIndex ? text.index(after: next) : text.endIndex
+            location = lineRange.upperBound
         }
         return result
     }
