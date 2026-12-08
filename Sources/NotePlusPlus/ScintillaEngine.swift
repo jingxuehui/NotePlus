@@ -46,6 +46,8 @@ final class ScintillaEngine: EditorEngine {
         NotePlusCore.lineAndColumn(in: text, at: location)
     }
 
+    func visibleLineRange() -> (first: Int, last: Int) { (1, 1) }
+
     func scrollToLine(_ line: Int) {}
     func scrollToRange(_ range: NSRange) {}
     func findAll(_ query: String, options: FindOptions) -> [NSRange] { [] }

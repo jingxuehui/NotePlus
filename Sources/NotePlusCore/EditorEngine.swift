@@ -27,6 +27,8 @@ public protocol EditorEngine: AnyObject {
     var onCursorChange: ((Int, Int) -> Void)? { get set }
 
     func lineAndColumn(at location: Int) -> (line: Int, column: Int)
+    /// 当前可视区域覆盖的行范围（1 基，含首尾），供文档地图画视口框
+    func visibleLineRange() -> (first: Int, last: Int)
     func scrollToLine(_ line: Int)
     /// 只滚动到指定范围可见，不改变选区、不抢焦点（查找时保持光标留在查找框）
     func scrollToRange(_ range: NSRange)
@@ -645,6 +647,26 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         bookmarkLines = lines
         ruler.bookmarks = lines
         ruler.needsDisplay = true
+    }
+
+    public func visibleLineRange() -> (first: Int, last: Int) {
+        guard let layout = textView.layoutManager, let container = textView.textContainer else { return (1, 1) }
+        let total = (textView.string as NSString).length
+        guard total > 0 else { return (1, 1) }
+        let origin = textView.textContainerOrigin
+        let visible = textView.visibleRect
+        let rect = NSRect(x: visible.minX - origin.x,
+                          y: visible.minY - origin.y,
+                          width: max(visible.width, 1),
+                          height: max(visible.height, 1))
+        // 只保证可见区域完成排版，大文件下 avoid 整篇 ensureLayout
+        layout.ensureLayout(forBoundingRect: rect, in: container)
+        let glyphs = layout.glyphRange(forBoundingRect: rect, in: container)
+        guard glyphs.length > 0 else { return (1, 1) }
+        let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let first = lineAndColumn(at: chars.location).line
+        let last = lineAndColumn(at: max(NSMaxRange(chars) - 1, chars.location)).line
+        return (first, max(last, first))
     }
 
     public func lineAndColumn(at location: Int) -> (line: Int, column: Int) {

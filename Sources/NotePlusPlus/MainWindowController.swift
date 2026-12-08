@@ -79,6 +79,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var dockMaximized: NPDockPanelKind?
     /// 编辑时防抖刷新停靠面板数据
     private var dockRefreshWorkItem: DispatchWorkItem?
+    /// 当前标签滚动区域的观察者（文档地图视口框用）
+    private var scrollObserver: NSObjectProtocol?
+    private weak var observedScrollView: NSScrollView?
 
     init() {
         let session = SessionStore.shared
@@ -971,7 +974,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let tab = current, !tab.isImageTab, !tab.isLoadingContent {
             let text = tab.engine.text
             if tab.isLargeFile {
-                // 大文件整篇逐行扫会卡死，只扫开头约 1 MB（按行边界截断），地图照样有结构
+                // 大文件整篇逐行扫会卡死，只取开头约 1 MB（按行边界截断）画缩略图
                 let ns = text as NSString
                 let limit = min(ns.length, 1 << 20)
                 let cut = ns.lineRange(for: NSRange(location: 0, length: limit)).upperBound
@@ -980,9 +983,37 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             } else {
                 dock.outlineView.update(text: text, language: tab.document.language)
             }
+            observeScrolling(of: tab)
+            updateMapViewport()
         } else {
             dock.outlineView.update(text: "", language: .plainText)
         }
+    }
+
+    /// 监听当前标签的滚动，把可视行范围同步给文档地图的视口框
+    private func observeScrolling(of tab: EditorTabViewController) {
+        guard let scrollView = tab.engine.view as? NSScrollView else { return }
+        guard observedScrollView !== scrollView else { return }
+        if let token = scrollObserver {
+            NotificationCenter.default.removeObserver(token)
+        }
+        observedScrollView = scrollView
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateMapViewport()
+        }
+    }
+
+    /// 把编辑器当前可见行范围推给文档地图
+    private func updateMapViewport() {
+        guard dockOrder.contains(.outline),
+              let tab = current, !tab.isImageTab, !tab.isLoadingContent else { return }
+        let range = tab.engine.visibleLineRange()
+        dock.outlineView.setVisibleLines(first: range.first, last: range.last)
     }
 
     /// 编辑时防抖刷新，避免每次按键都逐行扫描全文

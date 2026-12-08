@@ -88,7 +88,10 @@ final class NPDockPanelView: NSView {
         wantsLayer = true
 
         titleLabel.title = kind.title
-        titleLabel.font = NPUI.font(11.5, .semibold)
+        // 文档地图面板标题更醒目；文档列表保持原字号
+        titleLabel.font = kind == .outline
+            ? NPUI.font(14, .semibold)
+            : NPUI.font(11.5, .semibold)
         header.wantsLayer = true
         header.addSubview(titleLabel)
         for button in [collapseButton, maximizeButton, closeButton] {
@@ -412,138 +415,157 @@ private final class DockDocumentTableRowView: NSTableRowView {
 
 // MARK: - 文档地图
 
-/// 结构列表的一行：文字宽度按单元格自身 bounds 计算，避免列被自动拉伸后溢出裁切。
-final class NPDockOutlineCellView: NSTableCellView {
-    private let field = NSTextField(labelWithString: "")
+/// 文档地图：整篇文本的缩小版。
+/// 每行用微型字号绘制真实文本（保留缩进、注释配色），整篇按面板高度等比压缩；
+/// 半透明框标出编辑器当前可见范围，点击/拖动跳到对应行。
+final class NPDockCodeMapView: NSView {
+    /// 每行文本（超长文档只保留前若干行，避免绘制卡顿）
+    private var lines: [String] = []
+    /// 编辑器当前可见行范围（1 基，含首尾）
+    private var visibleFirst = 1
+    private var visibleLast = 1
+    /// 点击缩略图跳转（1 基行号）
+    var onJump: ((Int) -> Void)?
 
-    var title: String = "" {
-        didSet {
-            field.stringValue = title
-            field.textColor = NPTheme.palette.tabText
+    private static let maxLines = 20000
+
+    func update(text: String) {
+        // 按 NSString 的行边界切分：CRLF / CR / LF 都能正确分行
+        let ns = text as NSString
+        var result: [String] = []
+        result.reserveCapacity(1024)
+        var location = 0
+        while location < ns.length {
+            let range = ns.lineRange(for: NSRange(location: location, length: 0))
+            guard range.length > 0 else { break }
+            result.append(ns.substring(with: range).trimmingCharacters(in: .newlines))
+            if result.count >= Self.maxLines { break }
+            location = range.upperBound
         }
+        lines = result
+        needsDisplay = true
     }
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        field.font = NPUI.font(11)
-        field.lineBreakMode = .byTruncatingTail
-        field.textColor = NPTheme.palette.tabText
-        addSubview(field)
+    func setVisibleLines(first: Int, last: Int) {
+        let f = max(first, 1)
+        let l = max(last, f)
+        guard f != visibleFirst || l != visibleLast else { return }
+        visibleFirst = f
+        visibleLast = l
+        needsDisplay = true
     }
 
-    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
-
-    override func layout() {
-        super.layout()
-        field.frame = NSRect(x: 8, y: 2, width: max(bounds.width - 14, 20), height: 17)
+    /// 每行在缩略图里的高度：行多时压到很小，整篇都能塞进来
+    private var rowHeight: CGFloat {
+        guard !lines.isEmpty else { return 0 }
+        return max(min(bounds.height / CGFloat(lines.count), 6), 0.8)
     }
-}
-
-/// 顶部缩略条 + 当前文档的符号/结构列表，点击条目跳到对应行。
-final class NPDocumentOutlineView: NSView, NSTableViewDataSource, NSTableViewDelegate {
-    var items: [NPDockOutlineItem] = [] { didSet { tableView.reloadData(); emptyLabel.isHidden = !items.isEmpty } }
-    var onSelect: ((Int) -> Void)?
-
-    private let minimap = NPDockMinimapView()
-    private let scroll = NSScrollView()
-    private let tableView = NSTableView()
-    private let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("npDockOutline"))
-    private let emptyLabel = NSTextField(labelWithString: "（无结构信息）")
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        column.title = "结构"
-        tableView.addTableColumn(column)
-        tableView.headerView = nil
-        tableView.rowHeight = 21
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.backgroundColor = .clear
-        tableView.selectionHighlightStyle = .regular
-        tableView.target = self
-        tableView.action = #selector(rowClicked)
-        scroll.documentView = tableView
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        emptyLabel.alignment = .center
-        emptyLabel.font = NPUI.font(11)
-        addSubview(minimap)
-        addSubview(scroll)
-        addSubview(emptyLabel)
-        applyTheme()
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
-
-    func applyTheme() {
-        emptyLabel.textColor = NPTheme.palette.mutedText
-        tableView.backgroundColor = .clear
-        minimap.needsDisplay = true
-    }
-
-    /// 主题切换后刷新行文字色
-    func reloadRows() { tableView.reloadData() }
-
-    /// 用当前文本刷新结构条目与缩略条；大文件由调用方跳过以免逐行扫描卡顿。
-    func update(text: String, language: Language) {
-        items = DocumentMap.entries(in: text, language: language).map {
-            NPDockOutlineItem(title: $0.title, line: $0.line)
-        }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        minimap.lengths = lines.prefix(80).map { $0.count }
-        minimap.needsDisplay = true
-    }
-
-    override func layout() {
-        super.layout()
-        let minimapH: CGFloat = 30
-        minimap.frame = NSRect(x: 0, y: bounds.height - minimapH, width: bounds.width, height: minimapH)
-        scroll.frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(bounds.height - minimapH, 0))
-        let listHeight = max(bounds.height - minimapH, 0)
-        emptyLabel.frame = NSRect(x: 0, y: max(listHeight - 20, 0) / 2,
-                                  width: bounds.width, height: 20)
-        column.width = max(bounds.width, 40)
-    }
-
-    @objc private func rowClicked() {
-        let row = tableView.clickedRow
-        guard items.indices.contains(row) else { return }
-        onSelect?(items[row].line)
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard items.indices.contains(row) else { return nil }
-        let cell = NPDockOutlineCellView(frame: NSRect(x: 0, y: 0, width: tableView.frame.width, height: 21))
-        cell.title = items[row].title
-        return cell
-    }
-
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        let row = tableView.selectedRow
-        guard items.indices.contains(row) else { return }
-        onSelect?(items[row].line)
-    }
-}
-
-/// 结构图顶部的迷你缩略条：按前若干行的长度画细线。
-final class NPDockMinimapView: NSView {
-    var lengths: [Int] = []
 
     override func draw(_ dirtyRect: NSRect) {
-        let color = NPTheme.palette.mutedText.withAlphaComponent(0.55)
-        color.setFill()
-        let maxLength = max(lengths.max() ?? 1, 1)
-        let rowHeight: CGFloat = 2.4
-        let usableWidth = bounds.width - 12
-        for (index, length) in lengths.enumerated() {
-            let y = bounds.height - CGFloat(index + 1) * rowHeight
-            if y < 0 { break }
-            let width = min(max(CGFloat(length) / CGFloat(maxLength) * usableWidth, 2), usableWidth)
-            NSBezierPath(rect: NSRect(x: 6, y: y, width: width, height: 1)).fill()
+        super.draw(dirtyRect)
+        guard !lines.isEmpty else { return }
+        let palette = NPTheme.palette
+        let rowH = rowHeight
+        let inset: CGFloat = 8
+        let usableWidth = max(bounds.width - inset * 2, 10)
+        // 行太密时按整倍数抽样绘制：每行至少留 3pt 可视高度，微型文字才不会糊成一片
+        let step = max(Int((3.0 / rowH).rounded(.up)), 1)
+        let drawH = rowH * CGFloat(step)
+        // 字号跟随行高：行少时放大成可辨认的缩小版正文，行多时也保留清晰的文字纹理
+        let fontSize = min(max(drawH * 0.9, 2.4), 11)
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let codeColor = palette.tabText.withAlphaComponent(0.78)
+        let commentColor = palette.mutedText.withAlphaComponent(0.5)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: bounds).addClip()
+        for (index, line) in lines.enumerated() {
+            guard index % step == 0 else { continue }
+            let blockTop = bounds.height - CGFloat(index) * rowH
+            guard blockTop > -drawH else { break }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let isComment = trimmed.hasPrefix("//") || trimmed.hasPrefix("#")
+                || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*")
+                || trimmed.hasPrefix("<!--") || trimmed.hasPrefix("--")
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: isComment ? commentColor : codeColor
+            ]
+            // 保留原始前导缩进以呈现结构；超长行只画前面一段，避免逐行排版开销
+            let display = line.count > 320 ? String(line.prefix(320)) : line
+            (display as NSString).draw(
+                in: NSRect(x: inset, y: blockTop - drawH, width: usableWidth, height: drawH + 0.6),
+                withAttributes: attributes
+            )
         }
+        NSGraphicsContext.restoreGraphicsState()
+
+        // 当前可见范围的视口框
+        let top = bounds.height - CGFloat(visibleLast) * rowH
+        let bottom = bounds.height - CGFloat(visibleFirst - 1) * rowH
+        let rect = NSRect(x: 0, y: max(top, 0), width: bounds.width,
+                          height: max(min(bottom, bounds.height) - max(top, 0), rowH))
+        palette.tabSelectedAccent.withAlphaComponent(palette.isDark ? 0.18 : 0.12).setFill()
+        rect.fill()
+        palette.tabSelectedAccent.withAlphaComponent(0.35).setStroke()
+        let border = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
+        border.lineWidth = 1
+        border.stroke()
+    }
+
+    /// 把点击位置换算成行号并跳转
+    private func jump(to point: NSPoint) {
+        guard !lines.isEmpty else { return }
+        let rowH = rowHeight
+        guard rowH > 0 else { return }
+        let index = Int((bounds.height - point.y) / rowH)
+        let line = min(max(index + 1, 1), lines.count)
+        onJump?(line)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        jump(to: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        jump(to: convert(event.locationInWindow, from: nil))
+    }
+}
+
+/// 文档地图面板：承载缩略图，对外保持「更新文本 / 点击跳转 / 同步视口」的接口。
+final class NPDocumentOutlineView: NSView {
+    var onSelect: ((Int) -> Void)?
+
+    private let codeMap = NPDockCodeMapView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        codeMap.onJump = { [weak self] line in self?.onSelect?(line) }
+        addSubview(codeMap)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+
+    func applyTheme() { codeMap.needsDisplay = true }
+
+    /// 主题切换后重绘缩略图
+    func reloadRows() { codeMap.needsDisplay = true }
+
+    /// 用当前文本重绘缩略图（语言参数保留是为了不改变调用方签名）
+    func update(text: String, language: Language) {
+        _ = language
+        codeMap.update(text: text)
+    }
+
+    /// 编辑器滚动时同步视口框
+    func setVisibleLines(first: Int, last: Int) {
+        codeMap.setVisibleLines(first: first, last: last)
+    }
+
+    override func layout() {
+        super.layout()
+        codeMap.frame = bounds
     }
 }
 

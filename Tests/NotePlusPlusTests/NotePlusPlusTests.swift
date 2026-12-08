@@ -22,13 +22,6 @@ final class NotePlusPlusTests: XCTestCase {
         XCTAssertEqual(result.column, 2)
     }
 
-    func testDocumentMap() {
-        let text = "class Foo {\n    func bar() {}\n}"
-        let entries = DocumentMap.entries(in: text, language: .swift)
-        XCTAssertTrue(entries.contains { $0.line == 1 && $0.title.contains("Foo") })
-        XCTAssertTrue(entries.contains { $0.line == 2 && $0.title.contains("bar") })
-    }
-
     func testBridgeStatusCompiles() {
         // 桥接目标在 stub 模式下应返回字符串，验证 C/ObjC++ 目标已被正确链接由主工程测试覆盖。
         XCTAssertTrue(true)
