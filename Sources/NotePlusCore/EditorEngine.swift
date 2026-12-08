@@ -163,7 +163,8 @@ private func isWideCharacter(_ scalar: unichar) -> Bool {
     }
 }
 
-public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDelegate, NSTextStorageDelegate {
+public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDelegate, NSTextStorageDelegate,
+                                           NSMenuItemValidation {
     public let scrollView: NSScrollView
     private let textView: NPEditorTextView
     private let ruler: LineNumberRuler
@@ -591,6 +592,8 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         scrollView.rulersVisible = true
 
         super.init()
+        // 右键菜单：编辑动作走响应链，查找 / 替换 / 书签转发给标签控制器
+        textView.contextMenuProvider = { [weak self] in self?.contextMenu }
         storage.delegate = self
         textView.delegate = self
         applyTheme()
@@ -607,6 +610,54 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - 右键菜单
+
+    /// 编辑器右键菜单（懒建后缓存，右键时直接弹出）
+    private lazy var contextMenu: NSMenu = makeContextMenu()
+
+    /// 编辑器右键菜单：撤销 / 重做走本引擎（可校验可用性），剪切 / 复制 / 粘贴 / 删除 / 全选
+    /// 走响应链交给 NSTextView 处理，查找 / 替换 / 书签由标签控制器的同名 @objc 方法接收。
+    private func makeContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        // 不追加系统「查询 / 翻译 / 搜索」等上下文菜单插件，保持菜单简洁
+        menu.allowsContextMenuPlugIns = false
+        // 菜单项设置快捷键只是为了显示提示，上下文菜单不会参与全局快捷键分发
+        func add(_ title: String, _ action: Selector, target: AnyObject? = nil,
+                 key: String = "", modifiers: NSEvent.ModifierFlags = [.command]) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            item.target = target
+            menu.addItem(item)
+        }
+
+        add("撤销", #selector(undoEdit), target: self, key: "z")
+        add("重做", #selector(redoEdit), target: self, key: "Z", modifiers: [.command, .shift])
+        menu.addItem(.separator())
+        add("剪切", #selector(NSText.cut(_:)), key: "x")
+        add("复制", #selector(NSText.copy(_:)), key: "c")
+        add("粘贴", #selector(NSText.paste(_:)), key: "v")
+        add("删除", #selector(NSText.delete(_:)))
+        menu.addItem(.separator())
+        add("全选", #selector(NSText.selectAll(_:)), key: "a")
+        menu.addItem(.separator())
+        add("查找…", NSSelectorFromString("contextMenuFind"), key: "f")
+        add("替换…", NSSelectorFromString("contextMenuReplace"), key: "f", modifiers: [.command, .option])
+        menu.addItem(.separator())
+        add("添加/移除书签", NSSelectorFromString("contextMenuToggleBookmark"), key: "b")
+        return menu
+    }
+
+    @objc private func undoEdit() { textView.undoManager?.undo() }
+    @objc private func redoEdit() { textView.undoManager?.redo() }
+
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(undoEdit): return textView.undoManager?.canUndo ?? false
+        case #selector(redoEdit): return textView.undoManager?.canRedo ?? false
+        default: return true
+        }
     }
 
     @objc private func visibleBoundsDidChange() {

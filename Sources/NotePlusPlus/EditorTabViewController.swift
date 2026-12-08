@@ -545,6 +545,23 @@ final class EditorTabViewController: NSViewController {
         updateStatus()
     }
 
+    // MARK: - 编辑器右键菜单入口
+
+    /// 右键菜单里的查找 / 替换 / 书签：菜单项 target 为 nil，沿响应链找到这里
+    @objc func contextMenuFind() {
+        guard !isImageTab else { return }
+        toggleFindBar(true)
+    }
+
+    @objc func contextMenuReplace() {
+        guard !isImageTab else { return }
+        showFindBarWithReplace()
+    }
+
+    @objc func contextMenuToggleBookmark() {
+        toggleBookmark()
+    }
+
     func setTheme(_ theme: EditorTheme) {
         engine.theme = theme
         imageView?.applyTheme()

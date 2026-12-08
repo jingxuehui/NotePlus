@@ -22,6 +22,25 @@ final class NPEditorTextView: NSTextView {
         didSet { needsDisplay = true }
     }
 
+    // MARK: - 右键菜单
+
+    /// 右键菜单提供者：返回 nil 时退回系统默认处理
+    var contextMenuProvider: (() -> NSMenu?)?
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let menu = contextMenuProvider?() else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        // 右键点在选区外时把插入点移到点击处（与主流编辑器一致），点在选区内则保留选区
+        let point = convert(event.locationInWindow, from: nil)
+        let index = characterIndexForInsertion(at: point)
+        if index != NSNotFound, !NSLocationInRange(index, selectedRange()) {
+            setSelectedRange(NSRange(location: index, length: 0))
+        }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
     /// 每级缩进的列数
     private static let indentSize = 4
 
