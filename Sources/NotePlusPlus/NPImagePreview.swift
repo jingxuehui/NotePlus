@@ -87,12 +87,10 @@ final class NPImageView: NSView {
     private let scroll = NPImageScrollView()
     private let canvas: NPImageCanvas
     private let hud = NSView()
-    private let modeControl = NSSegmentedControl(
-        labels: ["适应窗口", "原始大小"],
-        trackingMode: .selectOne,
-        target: nil,
-        action: nil
-    )
+    private let zoomOutButton = NSButton(title: "−", target: nil, action: nil)
+    private let zoomInButton = NSButton(title: "+", target: nil, action: nil)
+    private let fitButton = NSButton(title: "适应窗口", target: nil, action: nil)
+    private let actualButton = NSButton(title: "原始大小", target: nil, action: nil)
     private let percentLabel = NSTextField(labelWithString: "100%")
 
     private(set) var mode: ZoomMode = .fit
@@ -159,19 +157,24 @@ final class NPImageView: NSView {
         addSubview(scroll)
 
         hud.wantsLayer = true
-        hud.layer?.cornerRadius = 7
+        hud.layer?.cornerRadius = 8
         hud.layer?.borderWidth = 1
         addSubview(hud)
 
-        modeControl.controlSize = .small
-        modeControl.segmentStyle = .rounded
-        modeControl.selectedSegment = 0
-        modeControl.target = self
-        modeControl.action = #selector(modeChanged)
-        hud.addSubview(modeControl)
+        // 底部居中工具条：− 比例 + 适应窗口 原始大小
+        for button in [zoomOutButton, zoomInButton, fitButton, actualButton] {
+            button.isBordered = false
+            button.target = self
+            button.font = NPUI.font(12, .medium)
+            hud.addSubview(button)
+        }
+        zoomOutButton.action = #selector(zoomOut)
+        zoomInButton.action = #selector(zoomIn)
+        fitButton.action = #selector(fitFromButton)
+        actualButton.action = #selector(actualFromButton)
 
-        percentLabel.font = NPUI.font(11, .medium)
-        percentLabel.alignment = .right
+        percentLabel.font = NPUI.font(12, .medium)
+        percentLabel.alignment = .center
         percentLabel.isEditable = false
         percentLabel.isSelectable = false
         percentLabel.isBordered = false
@@ -188,16 +191,20 @@ final class NPImageView: NSView {
     override func layout() {
         super.layout()
         scroll.frame = bounds
-        let hudWidth: CGFloat = 8 + 132 + 8 + 52 + 8
-        let hudHeight: CGFloat = 28
+        let hudWidth: CGFloat = 8 + 24 + 4 + 48 + 4 + 24 + 12 + 72 + 4 + 72 + 8
+        let hudHeight: CGFloat = 34
         hud.frame = NSRect(
-            x: max(bounds.width - hudWidth - 14, 0),
-            y: max(bounds.height - hudHeight - 14, 0),
-            width: hudWidth,
+            x: max((bounds.width - hudWidth) / 2, 0),
+            y: 20,
+            width: min(hudWidth, bounds.width),
             height: hudHeight
         )
-        modeControl.frame = NSRect(x: 8, y: (hudHeight - 20) / 2, width: 132, height: 20)
-        percentLabel.frame = NSRect(x: 8 + 132 + 8, y: (hudHeight - 16) / 2, width: 52, height: 16)
+        let y: CGFloat = (hudHeight - 22) / 2
+        zoomOutButton.frame = NSRect(x: 8, y: y, width: 24, height: 22)
+        percentLabel.frame = NSRect(x: 36, y: (hudHeight - 16) / 2, width: 48, height: 16)
+        zoomInButton.frame = NSRect(x: 88, y: y, width: 24, height: 22)
+        fitButton.frame = NSRect(x: 124, y: y, width: 72, height: 22)
+        actualButton.frame = NSRect(x: 200, y: y, width: 72, height: 22)
 
         if mode == .fit {
             applyFitZoom()
@@ -232,14 +239,13 @@ final class NPImageView: NSView {
         mode = newMode
         switch newMode {
         case .fit:
-            modeControl.selectedSegment = 0
             applyFitZoom()
         case .actual:
-            modeControl.selectedSegment = 1
             applyZoom(1)
         case .custom:
-            modeControl.selectedSegment = -1
+            break
         }
+        updateModeButtons()
         updatePercentLabel()
         if notify { onChange?() }
     }
@@ -261,7 +267,7 @@ final class NPImageView: NSView {
         guard delta != 0 else { return }
         let factor = pow(1.02, min(max(delta, -80), 80))
         mode = .custom
-        modeControl.selectedSegment = -1
+        updateModeButtons()
         applyZoom(scroll.magnification * factor)
         updatePercentLabel()
         onChange?()
@@ -272,13 +278,32 @@ final class NPImageView: NSView {
         scroll.magnification = scale
     }
 
+    /// 工具条缩放：每次点击按 1.25 倍步进，切到自定义模式
+    private func zoomByButton(factor: CGFloat) {
+        mode = .custom
+        updateModeButtons()
+        applyZoom(scroll.magnification * factor)
+        updatePercentLabel()
+        onChange?()
+    }
+
     private func updatePercentLabel() {
         percentLabel.stringValue = "\(zoomPercent)%"
     }
 
-    @objc private func modeChanged() {
-        applyMode(modeControl.selectedSegment == 0 ? .fit : .actual, notify: true)
+    /// 当前模式对应的按钮用强调色高亮
+    private func updateModeButtons() {
+        let palette = NPTheme.palette
+        fitButton.contentTintColor = mode == .fit ? palette.tabSelectedAccent : palette.fieldText
+        actualButton.contentTintColor = mode == .actual ? palette.tabSelectedAccent : palette.fieldText
+        zoomOutButton.contentTintColor = palette.fieldText
+        zoomInButton.contentTintColor = palette.fieldText
     }
+
+    @objc private func zoomOut() { zoomByButton(factor: 1 / 1.25) }
+    @objc private func zoomIn() { zoomByButton(factor: 1.25) }
+    @objc private func fitFromButton() { fitToWindow() }
+    @objc private func actualFromButton() { actualSize() }
 
     @objc private func handleDoubleClick() {
         applyMode(mode == .actual ? .fit : .actual, notify: true)
@@ -297,6 +322,7 @@ final class NPImageView: NSView {
         hud.layer?.backgroundColor = palette.fieldBackground.cgColor
         hud.layer?.borderColor = palette.fieldStroke.cgColor
         percentLabel.textColor = palette.mutedText
+        updateModeButtons()
         updatePercentLabel()
     }
 }
