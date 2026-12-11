@@ -217,6 +217,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         tabStrip.onPin = { [weak self] index in
             self?.togglePin(at: index)
         }
+        tabStrip.onContextMenu = { [weak self] index, _ in
+            self?.makeTabContextMenu(at: index)
+        }
         // 标签增删后行数可能变化，需重算标签栏高度（多行平铺）
         tabStrip.onItemsChanged = { [weak self] in
             self?.syncTabStripHeight()
@@ -867,6 +870,107 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             select(index: min(index, tabs.count - 1))
             persistSession()
         }
+    }
+
+    // MARK: - 标签右键菜单
+
+    /// 标签栏右键菜单：新建、关闭（可批量）、置顶、复制路径 / 定位文件
+    private func makeTabContextMenu(at index: Int) -> NSMenu? {
+        guard tabs.indices.contains(index) else { return nil }
+        let tab = tabs[index]
+        let menu = NSMenu()
+        menu.allowsContextMenuPlugIns = false
+        // 关闭批量项需要手工控制可用性（无右侧/左侧标签时置灰）
+        menu.autoenablesItems = false
+
+        func add(_ title: String, _ action: Selector, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = index
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+
+        add("新建标签页", #selector(contextNewTab))
+        menu.addItem(.separator())
+        add("关闭", #selector(contextCloseTab(_:)))
+        add("关闭其他标签", #selector(contextCloseOtherTabs(_:)), enabled: tabs.count > 1)
+        add("关闭右侧标签", #selector(contextCloseRightTabs(_:)), enabled: index < tabs.count - 1)
+        add("关闭左侧标签", #selector(contextCloseLeftTabs(_:)), enabled: index > 0)
+        menu.addItem(.separator())
+        add(tab.isPinned ? "取消置顶" : "置顶标签", #selector(contextTogglePin(_:)))
+        menu.addItem(.separator())
+        let hasFile = tab.document.fileURL != nil
+        add("复制文件路径", #selector(contextCopyPath(_:)), enabled: hasFile)
+        add("在 Finder 中显示", #selector(contextRevealInFinder(_:)), enabled: hasFile)
+        return menu
+    }
+
+    /// 菜单项里的行号在弹出期间不会变，直接用 representedObject 取回
+    private func contextIndex(of sender: NSMenuItem) -> Int? {
+        guard let index = sender.representedObject as? Int, tabs.indices.contains(index) else { return nil }
+        return index
+    }
+
+    @objc private func contextNewTab() {
+        newDocument()
+    }
+
+    @objc private func contextCloseTab(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender) else { return }
+        closeTab(at: index)
+    }
+
+    /// 关闭其他标签：从后往前删，索引不会漂移；逐个走 closeTab，遇到「取消」立即停止
+    @objc private func contextCloseOtherTabs(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender) else { return }
+        let keep = tabs[index]
+        for i in stride(from: tabs.count - 1, through: 0, by: -1) {
+            guard tabs.indices.contains(i), tabs[i] !== keep else { continue }
+            let before = tabs.count
+            closeTab(at: i)
+            if tabs.count == before { return }
+        }
+    }
+
+    @objc private func contextCloseRightTabs(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender) else { return }
+        guard tabs.count - 1 > index else { return }
+        for i in stride(from: tabs.count - 1, through: index + 1, by: -1) {
+            let before = tabs.count
+            closeTab(at: i)
+            if tabs.count == before { return }
+        }
+    }
+
+    @objc private func contextCloseLeftTabs(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender) else { return }
+        guard index > 0 else { return }
+        for _ in 0..<index {
+            let before = tabs.count
+            closeTab(at: 0)
+            if tabs.count == before { return }
+        }
+    }
+
+    @objc private func contextTogglePin(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender) else { return }
+        togglePin(at: index)
+    }
+
+    @objc private func contextCopyPath(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender),
+              let url = tabs[index].document.fileURL else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(url.path, forType: .string)
+        showCopiedToast()
+    }
+
+    @objc private func contextRevealInFinder(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender),
+              let url = tabs[index].document.fileURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     func toggleFind() { current?.toggleFindBar() }

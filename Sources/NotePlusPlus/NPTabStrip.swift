@@ -20,6 +20,8 @@ final class NPTabStrip: NSView {
     var onSelect: ((Int) -> Void)?
     var onClose: ((Int) -> Void)?
     var onPin: ((Int) -> Void)?
+    /// 右键标签：外部按需返回菜单（nil 表示不弹）
+    var onContextMenu: ((Int, NSEvent) -> NSMenu?)?
     /// 点击「多行平铺」按钮（由外部控制器切换并持久化）
     var onToggleWrap: (() -> Void)?
     /// 标签增删 / 宽度变化后回调：多行平铺所需高度可能变了，外部据此重排界面
@@ -306,6 +308,10 @@ final class NPTabStrip: NSView {
                 onClose: { [weak self] in self?.onClose?(index) },
                 onPin: { [weak self] in self?.onPin?(index) }
             )
+            cell.onContextMenu = { [weak self, weak cell] event in
+                guard let self, let cell, let menu = self.onContextMenu?(index, event) else { return }
+                NSMenu.popUpContextMenu(menu, with: event, for: cell)
+            }
             addSubview(cell)
             cells.append(cell)
         }
@@ -397,6 +403,8 @@ private final class NPTabCell: NSView {
     private let onSelect: () -> Void
     private let onClose: () -> Void
     private let onPin: () -> Void
+    /// 右键菜单回调（由标签栏注入）
+    var onContextMenu: ((NSEvent) -> Void)?
 
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
@@ -589,6 +597,14 @@ private final class NPTabCell: NSView {
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
         onSelect()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let onContextMenu else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        onContextMenu(event)
     }
 
     override func mouseEntered(with event: NSEvent) {
