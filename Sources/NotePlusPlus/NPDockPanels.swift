@@ -5,11 +5,13 @@ import NotePlusCore
 enum NPDockPanelKind: String, CaseIterable {
     case documentList = "list"
     case outline = "outline"
+    case search = "search"
 
     var title: String {
         switch self {
         case .documentList: return "文档列表"
         case .outline: return "文档地图"
+        case .search: return "搜索结果"
         }
     }
 }
@@ -577,6 +579,7 @@ final class NPDocumentOutlineView: NSView {
 final class NPDockContainerView: NSView {
     let documentListView = NPDocumentListView()
     let outlineView = NPDocumentOutlineView()
+    let searchView = NPDockSearchView()
 
     var onClose: ((NPDockPanelKind) -> Void)?
     var onCollapse: ((NPDockPanelKind) -> Void)?
@@ -642,12 +645,18 @@ final class NPDockContainerView: NSView {
         for panel in panelViews.values { panel.applyTheme() }
         documentListView.applyTheme()
         outlineView.applyTheme()
+        searchView.applyTheme()
         documentListView.reloadRows()
         outlineView.reloadRows()
+        searchView.reloadRows()
     }
 
     private func body(for kind: NPDockPanelKind) -> NSView {
-        kind == .documentList ? documentListView : outlineView
+        switch kind {
+        case .documentList: return documentListView
+        case .outline: return outlineView
+        case .search: return searchView
+        }
     }
 
     private func rebuild() {

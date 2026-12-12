@@ -171,6 +171,8 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
 
     public var onTextChange: ((String) -> Void)?
     public var onCursorChange: ((Int, Int) -> Void)?
+    /// 每一次用户编辑（输入 / 删除 / 粘贴 …）都按「范围 + 替换文本」上报，供宏录制使用
+    public var onUserEdit: ((NSRange, String) -> Void)?
 
     /// 从 Finder 拖入文件时转发给主窗口打开（返回 true 表示已处理）
     public var onFileDrop: (([URL]) -> Bool)? {
@@ -862,6 +864,16 @@ public final class NativeTextEditorEngine: NSObject, EditorEngine, NSTextViewDel
         let range = selectedRange
         textView.textStorage?.replaceCharacters(in: range, with: value)
         selectedRange = NSRange(location: range.location + value.utf16.count, length: 0)
+    }
+
+    /// 用户编辑（键盘输入 / 删除 / 粘贴 / 菜单替换）都会先走这里：
+    /// 把「范围 + 替换文本」上报给宏录制器；整体灌入文本时 isReplacingText 为 true，不上报。
+    public func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange,
+                         replacementString: String?) -> Bool {
+        if let replacement = replacementString, !isReplacingText {
+            onUserEdit?(affectedCharRange, replacement)
+        }
+        return true
     }
 
     public func textStorage(_ textStorage: NSTextStorage, willProcessEditing editMask: NSTextStorageEditActions, range: NSRange, changeInLength: Int) {

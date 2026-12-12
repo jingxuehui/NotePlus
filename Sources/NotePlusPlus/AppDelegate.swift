@@ -109,8 +109,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(NSMenuItem.separator())
         editMenu.addItem(withTitle: "行排序", action: #selector(sortLines), keyEquivalent: "").target = self
         editMenu.addItem(withTitle: "增加缩进", action: #selector(indentLines), keyEquivalent: "").target = self
+        editMenu.addItem(NSMenuItem.separator())
+        let recordItem = editMenu.addItem(withTitle: "录制宏", action: #selector(toggleMacroRecording),
+                                          keyEquivalent: "m")
+        recordItem.target = self
+        recordItem.keyEquivalentModifierMask = [.command, .shift]
+        let playItem = editMenu.addItem(withTitle: "回放宏", action: #selector(playMacro), keyEquivalent: "p")
+        playItem.target = self
+        playItem.keyEquivalentModifierMask = [.command, .shift]
         edit.submenu = editMenu
         main.addItem(edit)
+
+        let search = NSMenuItem()
+        let searchMenu = NSMenu(title: "搜索")
+        searchMenu.addItem(withTitle: "查找", action: #selector(find), keyEquivalent: "f").target = self
+        let inFilesItem = searchMenu.addItem(withTitle: "在文件中搜索…",
+                                            action: #selector(searchInFiles), keyEquivalent: "f")
+        inFilesItem.target = self
+        inFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        search.submenu = searchMenu
+        main.addItem(search)
 
         let view = NSMenuItem()
         let viewMenu = NSMenu(title: "视图")
@@ -129,6 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(withTitle: "缩小字体", action: #selector(smallerFont), keyEquivalent: "-").target = self
         viewMenu.addItem(NSMenuItem.separator())
         viewMenu.addItem(withTitle: "显示缩进参考线", action: #selector(toggleIndentGuides), keyEquivalent: "").target = self
+        viewMenu.addItem(withTitle: "分屏编辑", action: #selector(toggleSplitPane), keyEquivalent: "\\").target = self
         view.submenu = viewMenu
         main.addItem(view)
 
@@ -203,6 +222,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func bookmark() { frontWindow?.toggleBookmark() }
     @objc private func toggleExplorerDoc() { frontWindow?.toggleExplorer() }
     @objc private func toggleIndentGuides() { frontWindow?.toggleIndentGuides() }
+    @objc private func searchInFiles() { frontWindow?.openGlobalSearch() }
+    @objc private func toggleSplitPane() { frontWindow?.toggleSplit() }
+    @objc private func toggleMacroRecording() { frontWindow?.toggleMacroRecording() }
+    @objc private func playMacro() { frontWindow?.playMacro() }
     @objc private func setThemeModeFromMenu(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let mode = NPThemeMode(rawValue: raw) else { return }
         frontWindow?.setThemeMode(mode)

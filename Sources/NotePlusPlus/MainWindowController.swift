@@ -83,6 +83,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var scrollObserver: NSObjectProtocol?
     private weak var observedScrollView: NSScrollView?
 
+    // MARK: - 分屏
+
+    /// 右栏显示的标签下标（nil = 未分屏）
+    private var rightIndex: Int?
+    /// 当前焦点在哪一栏：状态栏 / 查找 / 保存等操作都作用在这一栏的标签上
+    private enum ActivePane {
+        case left
+        case right
+    }
+    private var activePane: ActivePane = .left
+    /// 右栏外壳：顶部标题条 + 内容区
+    private let secondaryPane = NSView()
+    private let secondaryHeader = NPPaneHeaderView()
+    private let secondaryContent = NSView()
+    /// 左右两栏之间的 1pt 分隔线
+    private let splitDivider = NSView()
+    private var secondaryHeaderHeight: CGFloat { NPUI.scaled(22) }
+    /// 点击编辑器判断焦点落在哪一栏（AppKit 没有直接的「哪个分栏获得焦点」回调）
+    private var paneClickMonitor: Any?
+
+    // MARK: - 宏
+
+    private let macro = NPMacroController()
+    /// 跨文件搜索的请求序号：旧请求晚到时直接丢弃
+    private var searchGeneration = 0
+
     init() {
         let session = SessionStore.shared
         // 恢复上次的外观模式（亮 / 暗 / 跟随系统）
@@ -179,6 +205,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         editorCard.addSubview(toolBar)
         editorCard.addSubview(tabStrip)
         editorCard.addSubview(container)
+
+        // 分屏右栏：顶部一条窄标题栏（显示右栏文件名 / 点开换文档），下面是编辑区
+        splitDivider.wantsLayer = true
+        splitDivider.isHidden = true
+        secondaryPane.isHidden = true
+        secondaryHeader.onPick = { [weak self] in self?.showRightPanePicker() }
+        secondaryHeader.onClose = { [weak self] in self?.disableSplit() }
+        secondaryPane.addSubview(secondaryHeader)
+        secondaryPane.addSubview(secondaryContent)
+        editorCard.addSubview(splitDivider)
+        editorCard.addSubview(secondaryPane)
         explorer.isHidden = !showExplorer
         explorer.onRequestOpenFolder = { [weak self] in self?.openFolder() }
         explorer.onOpenFile = { [weak self] url in self?.openFile(url) }
@@ -232,6 +269,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         tabStrip.onItemsChanged = { [weak self] in
             self?.syncTabStripHeight()
         }
+
+        // 宏：状态变化刷新菜单/工具栏，提示走 toast
+        macro.onMessage = { [weak self] text in self?.showToast(text) }
+        macro.onChange = { [weak self] in self?.refreshMacroUI() }
+        installPaneClickMonitor()
 
         layoutChrome(in: content.bounds)
         welcomeTab = newDocument()
@@ -345,7 +387,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let tabY = max(toolY - tabsHeight, 0)
         toolBar.frame = NSRect(x: 0, y: toolY, width: cardWidth, height: min(toolHeight, cardHeight))
         tabStrip.frame = NSRect(x: 0, y: tabY, width: mainWidth, height: min(tabsHeight, max(toolY, 0)))
-        container.frame = NSRect(x: 0, y: 0, width: mainWidth, height: tabY)
+
+        // 分屏：左右各占一半（中间 1pt 分隔线），右栏顶部留出标题条
+        let splitOn = isSplit
+        let dividerWidth: CGFloat = splitOn ? 1 : 0
+        let leftWidth = splitOn ? max(floor((mainWidth - dividerWidth) / 2), 120) : mainWidth
+        container.frame = NSRect(x: 0, y: 0, width: leftWidth, height: tabY)
+        splitDivider.isHidden = !splitOn
+        splitDivider.layer?.backgroundColor = NPTheme.palette.cardStroke.cgColor
+        splitDivider.frame = NSRect(x: leftWidth, y: 0, width: dividerWidth, height: tabY)
+        secondaryPane.isHidden = !splitOn
+        secondaryPane.frame = NSRect(x: leftWidth + dividerWidth, y: 0,
+                                     width: max(mainWidth - leftWidth - dividerWidth, 0), height: tabY)
+        let headerHeight = splitOn ? min(secondaryHeaderHeight, secondaryPane.bounds.height) : 0
+        secondaryHeader.frame = NSRect(x: 0, y: secondaryPane.bounds.height - headerHeight,
+                                       width: secondaryPane.bounds.width, height: headerHeight)
+        secondaryContent.frame = NSRect(x: 0, y: 0, width: secondaryPane.bounds.width,
+                                        height: max(secondaryPane.bounds.height - headerHeight, 0))
+
         dock.isHidden = dockOrder.isEmpty
         dock.currentWidth = dockWidth
         dock.frame = NSRect(x: mainWidth, y: 0, width: dockWidth, height: toolY)
@@ -353,9 +412,37 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         menuBar.relayout()
         toolBar.relayout()
         tabStrip.relayout()
-        for tab in tabs {
-            tab.view.frame = container.bounds
+        placeTabViews()
+    }
+
+    /// 把每个标签的视图放到它该在的栏里：左栏当前标签、右栏分屏标签，其余隐藏。
+    private func placeTabViews() {
+        let splitOn = isSplit
+        for (index, tab) in tabs.enumerated() {
+            var target: NSView?
+            if index == selectedIndex {
+                target = container
+            } else if splitOn, index == rightIndex {
+                target = secondaryContent
+            }
+            tab.view.isHidden = target == nil
+            guard let pane = target else { continue }
+            if tab.view.superview !== pane {
+                pane.addSubview(tab.view)
+            }
+            tab.view.frame = pane.bounds
         }
+        updateSecondaryHeader()
+    }
+
+    /// 右栏标题条：显示右栏文档名，并在未分屏时清空
+    private func updateSecondaryHeader() {
+        guard isSplit, let index = rightIndex, tabs.indices.contains(index) else {
+            secondaryHeader.title = ""
+            return
+        }
+        let tab = tabs[index]
+        secondaryHeader.title = "右栏 · " + tab.document.title
     }
 
     /// 卡片投影：暗色下加重保证可见，亮色收得很淡以免把 #FDFDFD 窗口底色压灰
@@ -371,9 +458,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                                   cornerWidth: cardRadius, cornerHeight: cardRadius, transform: nil)
     }
 
+    /// 当前操作目标：分屏时取焦点所在那一栏的标签
     private var current: EditorTabViewController? {
-        guard tabs.indices.contains(selectedIndex) else { return nil }
-        return tabs[selectedIndex]
+        switch activePane {
+        case .left:
+            guard tabs.indices.contains(selectedIndex) else { return nil }
+            return tabs[selectedIndex]
+        case .right:
+            guard let index = rightIndex, tabs.indices.contains(index) else { return nil }
+            return tabs[index]
+        }
+    }
+
+    /// 右栏是否处于分屏状态
+    private var isSplit: Bool {
+        guard let index = rightIndex, tabs.indices.contains(index) else { return false }
+        return index != selectedIndex
     }
 
     /// 新建文档默认命名：新文件 1.txt / 新文件 2.txt …（取当前未被占用的最小编号）
@@ -434,6 +534,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         // 全局换行设置只在新标签建立时生效（applyEditorGlobals 只处理已存在的标签）
         if !controller.isImageTab {
             controller.engine.wrapsText = editorWrap
+            // 宏录制：编辑器的每一次文本替换都上报
+            controller.engine.onUserEdit = { [weak self, weak controller] range, replacement in
+                guard let self, let controller else { return }
+                self.macro.record(range: range, replacement: replacement, from: controller)
+            }
             // 编辑器上的文件拖放与窗口根视图同一套处理：拖入显示高亮框，松手打开
             controller.engine.onFileDragHover = { [weak self] entered in
                 guard let self, let drop = self.window?.contentView as? NPFileDropView else { return }
@@ -465,11 +570,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         loadPendingContentIfNeeded(for: tabs[index])
         // 加载过程可能移除失效的占位标签，重新校验
         guard tabs.indices.contains(index) else { return }
+        let previousLeft = selectedIndex
         selectedIndex = index
-        for (i, tab) in tabs.enumerated() {
-            tab.view.isHidden = i != index
-            if i == index { tab.view.frame = container.bounds }
+        activePane = .left
+        // 分屏时两栏不能显示同一个标签：点中的正是右栏那个标签就把两栏内容互换
+        // （重复点当前左栏标签不动，避免误触发交换）
+        if var right = rightIndex, index != previousLeft {
+            if right == index {
+                if tabs.indices.contains(previousLeft), previousLeft != index {
+                    right = previousLeft
+                } else if index + 1 < tabs.count {
+                    right = index + 1
+                } else if index > 0 {
+                    right = index - 1
+                }
+            }
+            rightIndex = (right != index && tabs.indices.contains(right)) ? right : nil
         }
+        placeTabViews()
+        macro.stopIfRecordingSwitched(to: tabs[index])
         tabStrip.items = tabs.map { tabItem(for: $0) }
         tabStrip.selectedIndex = index
         window?.title = "\(tabs[index].document.title) — NotePlus+"
@@ -872,6 +991,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         tab.view.removeFromSuperview()
         knownModification.removeValue(forKey: ObjectIdentifier(tab))
         tabs.remove(at: index)
+        // 分屏下标随删除左移；被删的正是右栏、或剩不到两个标签时关闭分屏
+        if let right = rightIndex {
+            if right == index {
+                rightIndex = nil
+            } else if right > index {
+                rightIndex = right - 1
+            }
+        }
+        if tabs.count < 2 { rightIndex = nil }
         if tabs.isEmpty {
             newDocument()
         } else {
@@ -907,6 +1035,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         add("关闭左侧标签", #selector(contextCloseLeftTabs(_:)), enabled: index > 0)
         menu.addItem(.separator())
         add(tab.isPinned ? "取消置顶" : "置顶标签", #selector(contextTogglePin(_:)))
+        add("在右侧打开", #selector(contextOpenInRight(_:)), enabled: tabs.count > 1)
         menu.addItem(.separator())
         let hasFile = tab.document.fileURL != nil
         add("复制文件路径", #selector(contextCopyPath(_:)), enabled: hasFile)
@@ -966,6 +1095,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         togglePin(at: index)
     }
 
+    /// 把该标签放到右栏（点的是左栏那个标签时，左栏换成一个相邻标签）
+    @objc private func contextOpenInRight(_ sender: NSMenuItem) {
+        guard let index = contextIndex(of: sender), tabs.count > 1 else { return }
+        if index != selectedIndex {
+            openInRightPane(index: index)
+            return
+        }
+        var other = index + 1 < tabs.count ? index + 1 : index - 1
+        if other == index { other = 0 }
+        rightIndex = index
+        select(index: other)
+        rightIndex = index
+        activePane = .right
+        applySplitLayout()
+    }
+
     @objc private func contextCopyPath(_ sender: NSMenuItem) {
         guard let index = contextIndex(of: sender),
               let url = tabs[index].document.fileURL else { return }
@@ -992,7 +1137,241 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// 增加选中行的缩进
     func indentSelectedLines() { current?.indentSelectedLines() }
 
-    // MARK: - 右侧停靠面板（文档列表 / 文档结构图）
+    // MARK: - 分屏编辑
+
+    /// 开 / 关分屏：右栏显示与左栏不同的标签
+    func toggleSplit() {
+        if isSplit { disableSplit() } else { enableSplit() }
+    }
+
+    private func enableSplit() {
+        guard !isSplit else { return }
+        guard tabs.count > 1 else {
+            showToast("至少打开两个标签才能分屏")
+            return
+        }
+        var candidate = selectedIndex + 1
+        if candidate >= tabs.count { candidate = 0 }
+        if candidate == selectedIndex { candidate = tabs.count - 1 }
+        guard candidate != selectedIndex else { return }
+        rightIndex = candidate
+        activePane = .left
+        applySplitLayout()
+        if let right = rightIndex, tabs.indices.contains(right) {
+            showToast("已分屏，右栏为 \(tabs[right].document.displayName)")
+        }
+    }
+
+    private func disableSplit() {
+        guard rightIndex != nil else { return }
+        rightIndex = nil
+        activePane = .left
+        applySplitLayout()
+    }
+
+    /// 把某个已打开的标签放到右栏
+    private func openInRightPane(index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        guard index != selectedIndex else {
+            showToast("这个标签已经在左栏了")
+            return
+        }
+        rightIndex = index
+        activePane = .right
+        applySplitLayout()
+    }
+
+    private func applySplitLayout() {
+        prepareRightPaneTab()
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+        toolBar.items = makeToolItems()
+        menuBar.menus = makeMenus()
+        refreshStatusBar()
+        refreshDock()
+        persistSession()
+    }
+
+    /// 点右栏标题：弹出可放到右栏的标签列表
+    /// 右栏标签若是会话惰性恢复的占位标签，先读入内容，否则右栏会是一张空白编辑区
+    private func prepareRightPaneTab() {
+        guard let index = rightIndex, tabs.indices.contains(index) else { return }
+        let target = tabs[index]
+        guard target.isContentPending else { return }
+        let leftTab = tabs.indices.contains(selectedIndex) ? tabs[selectedIndex] : nil
+        loadPendingContentIfNeeded(for: target)
+        // 大文件会新建占位标签并被 newDocument 选中，这里把左栏的选择恢复回来
+        if let leftTab, let leftIndex = tabs.firstIndex(where: { $0 === leftTab }),
+           leftIndex != selectedIndex {
+            rightIndex = index
+            select(index: leftIndex)
+        }
+        // 占位标签可能已被替换成真实标签（大文件 / 图片），按文件路径重新定位右栏
+        if tabs.firstIndex(where: { $0 === target }) == nil {
+            if let url = target.document.fileURL,
+               let newIndex = tabs.firstIndex(where: { $0.document.fileURL == url }) {
+                rightIndex = newIndex
+            } else {
+                rightIndex = nil
+            }
+        }
+    }
+
+    private func showRightPanePicker() {
+        guard isSplit else { return }
+        let menu = NSMenu()
+        for (index, tab) in tabs.enumerated() where index != selectedIndex {
+            let item = NSMenuItem(title: tab.document.title,
+                                  action: #selector(pickRightTab(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = index
+            item.state = index == rightIndex ? .on : .off
+            menu.addItem(item)
+        }
+        guard !menu.items.isEmpty else { return }
+        menu.addItem(.separator())
+        let close = NSMenuItem(title: "关闭分屏", action: #selector(menuCloseSplit), keyEquivalent: "")
+        close.target = self
+        menu.addItem(close)
+        let point = NSPoint(x: 8, y: secondaryHeader.bounds.height + 4)
+        menu.popUp(positioning: nil, at: point, in: secondaryHeader)
+    }
+
+    @objc private func pickRightTab(_ sender: NSMenuItem) {
+        guard let index = sender.representedObject as? Int else { return }
+        openInRightPane(index: index)
+    }
+
+    @objc private func menuToggleSplit() { toggleSplit() }
+    @objc private func menuCloseSplit() { disableSplit() }
+
+    /// 分屏时点击编辑器判断焦点落在哪一栏：状态栏 / 查找 / 保存都跟着焦点栏走
+    private func installPaneClickMonitor() {
+        paneClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+            self?.handlePaneClick(event)
+            return event
+        }
+    }
+
+    private func handlePaneClick(_ event: NSEvent) {
+        guard isSplit, let window, event.window === window else { return }
+        let inSecondary = secondaryContent.convert(event.locationInWindow, from: nil)
+        if secondaryContent.bounds.contains(inSecondary) {
+            setActivePane(.right)
+            return
+        }
+        let inPrimary = container.convert(event.locationInWindow, from: nil)
+        if container.bounds.contains(inPrimary) {
+            setActivePane(.left)
+        }
+    }
+
+    private func setActivePane(_ pane: ActivePane) {
+        guard pane != activePane else { return }
+        guard pane == .left || isSplit else { return }
+        activePane = pane
+        refreshStatusBar()
+        refreshDock()
+        refreshMacroUI()
+    }
+
+    // MARK: - 宏
+
+    /// 工具栏 / 菜单的录制按钮：录制中再点一次即停止并保存
+    func toggleMacroRecording() {
+        guard let tab = current else { return }
+        if macro.isRecording {
+            macro.stopRecording()
+        } else {
+            macro.startRecording(in: tab)
+        }
+        refreshMacroUI()
+    }
+
+    /// 在当前光标处回放上次录制的宏
+    func playMacro() {
+        guard let tab = current else { return }
+        macro.play(in: tab)
+        refreshMacroUI()
+    }
+
+    func clearMacro() {
+        macro.clearMacro()
+        refreshMacroUI()
+    }
+
+    /// 录制状态变化后刷新工具栏高亮与菜单勾选（状态没变时不重复重建）
+    private var macroSignature = ""
+    private func refreshMacroUI() {
+        let signature = "\(macro.isRecording)-\(macro.isPaused)-\(macro.hasMacro)"
+        guard signature != macroSignature else { return }
+        macroSignature = signature
+        toolBar.items = makeToolItems()
+        menuBar.menus = makeMenus()
+    }
+
+    // MARK: - 全局文件搜索
+
+    /// 打开「搜索结果」面板并聚焦搜索框
+    func openGlobalSearch() {
+        setDockPanel(.search, visible: true)
+        // 结果里带行预览，太窄看不清，最小给到 320
+        if dockPanelWidth < 320 { dockPanelWidth = 320 }
+        if let content = window?.contentView { layoutChrome(in: content.bounds) }
+        dock.searchView.focusField()
+        dock.searchView.searchIfNeeded()
+        persistSession()
+    }
+
+    /// 搜索范围：优先资源管理器里打开的文件夹，否则退回当前文件所在目录
+    private func searchRoots() -> [URL] {
+        let folders = explorer.folderPaths
+        if !folders.isEmpty { return folders.map { URL(fileURLWithPath: $0) } }
+        if let tab = current, let url = tab.document.fileURL {
+            return [url.deletingLastPathComponent()]
+        }
+        return []
+    }
+
+    private func runGlobalSearch(query: String, options: FindOptions) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchGeneration += 1
+        guard !trimmed.isEmpty else {
+            dock.searchView.clearResults()
+            dock.searchView.setStatus("输入关键词开始搜索")
+            return
+        }
+        let roots = searchRoots()
+        guard !roots.isEmpty else {
+            dock.searchView.clearResults()
+            dock.searchView.setStatus("请先在资源管理器打开文件夹")
+            return
+        }
+        searchGeneration += 1
+        let generation = searchGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            let summary = FileSearch.search(query: query, options: options, roots: roots)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.searchGeneration else { return }
+                if summary.searchedFiles == 0 {
+                    self.dock.searchView.clearResults()
+                    self.dock.searchView.setStatus("这里没有可搜索的文本文件")
+                    return
+                }
+                self.dock.searchView.show(summary, query: query)
+            }
+        }
+    }
+
+    /// 点击搜索结果：打开文件并跳到命中行
+    private func openSearchResult(url: URL, line: Int) {
+        openFile(url)
+        guard let tab = tabs.first(where: { $0.document.fileURL == url }) else { return }
+        select(tab: tab)
+        tab.restoreCursor(line: line, column: 1)
+        tab.engine.focus()
+    }
+
+    // MARK: - 右侧停靠面板（文档列表 / 文档地图 / 搜索结果）
 
     private func configureDockCallbacks() {
         dock.documentListView.onSelect = { [weak self] index in
@@ -1023,6 +1402,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         dock.onResize = { [weak self] width in self?.setDockPanelWidth(width) }
         dock.onResizeEnd = { [weak self] in self?.persistSession() }
+        dock.searchView.onSearch = { [weak self] query, options in
+            self?.runGlobalSearch(query: query, options: options)
+        }
+        dock.searchView.onSelect = { [weak self] url, line in
+            self?.openSearchResult(url: url, line: line)
+        }
     }
 
     /// 拖动停靠区左缘分隔线调整宽度：160–480，且至少给编辑区留 260pt
@@ -1296,9 +1681,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         let newIndex = tabs.firstIndex(where: { $0 === tab }) ?? 0
         selectedIndex = newIndex
-        for (i, item) in tabs.enumerated() {
-            item.view.isHidden = i != newIndex
+        // 置顶会重排标签顺序，分屏右栏下标跟着新位置走
+        if let right = rightIndex, let rightTab = tabs.indices.contains(right) ? tabs[right] : nil {
+            rightIndex = tabs.firstIndex(where: { $0 === rightTab })
         }
+        placeTabViews()
         tabStrip.items = tabs.map { tabItem(for: $0) }
         tabStrip.selectedIndex = newIndex
         window?.title = "\(tab.document.title) — NotePlus+"
@@ -1480,6 +1867,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         tabStrip.items = tabs.map { tabItem(for: $0) }
         updateTitle(for: new)
+        placeTabViews()
     }
 
     /// 惰性加载失败（图片无法解码 / 文件读不到）：静默移除占位标签并回写会话
@@ -1487,6 +1875,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return }
         tab.view.removeFromSuperview()
         tabs.remove(at: index)
+        if let right = rightIndex {
+            if right == index { rightIndex = nil }
+            else if right > index { rightIndex = right - 1 }
+        }
+        if tabs.count < 2 { rightIndex = nil }
         tabStrip.items = tabs.map { tabItem(for: $0) }
         persistSession()
         if tabs.isEmpty {
@@ -1595,7 +1988,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             NPToolBarView.Item("arrow.up.arrow.down", "行排序", #selector(menuSortLines), separated: true),
             NPToolBarView.Item("increase.indent", "显示缩进参考线", #selector(menuIndentGuides), active: indentGuides),
             NPToolBarView.Item("arrow.turn.down.left", "自动换行", #selector(menuToggleEditorWrap), active: editorWrap),
-            NPToolBarView.Item("list.bullet.rectangle", "文档列表", #selector(menuDockDocumentList), active: dockOrder.contains(.documentList)),
+            NPToolBarView.Item("doc.text.magnifyingglass", "在文件中搜索 (Cmd+Shift+F)", #selector(menuGlobalSearch), separated: true),
+            NPToolBarView.Item("rectangle.split.2x1", "分屏编辑 (Cmd+\\)", #selector(menuToggleSplit), active: isSplit),
+            NPToolBarView.Item("list.bullet.rectangle", "文档列表", #selector(menuDockDocumentList), separated: true, active: dockOrder.contains(.documentList)),
             NPToolBarView.Item("list.bullet.indent", "文档地图", #selector(menuDockOutline), active: dockOrder.contains(.outline)),
             NPToolBarView.Item("bookmark", "书签 (Cmd+B)", #selector(menuBookmark))
         ]
@@ -1635,9 +2030,52 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         edit.addItem(menuItem("行排序", action: #selector(menuSortLines), target: self))
         edit.addItem(menuItem("增加缩进", action: #selector(menuIndent), target: self))
 
+        // 宏：录制 / 暂停 / 回放 / 清除（标题栏左侧独立菜单）
+        let macroMenu = NSMenu(title: "宏")
+        // 关闭自动启用：暂停 / 回放 / 清除按当前状态手动置灰，避免 AppKit 一律启用
+        macroMenu.autoenablesItems = false
+        let recordItem = menuItem(
+            macro.isRecording ? "停止录制宏（已录 \(macro.recordedStepCount) 步）" : "开始录制宏",
+            action: #selector(menuToggleMacro),
+            key: "m",
+            target: self
+        )
+        recordItem.keyEquivalentModifierMask = [.command, .shift]
+        macroMenu.addItem(recordItem)
+        let pauseItem = menuItem(
+            macro.isPaused ? "继续录制" : "暂停录制",
+            action: #selector(menuToggleMacroPause),
+            target: self
+        )
+        pauseItem.isEnabled = macro.isRecording
+        macroMenu.addItem(pauseItem)
+        macroMenu.addItem(NSMenuItem.separator())
+        let playItem = menuItem("回放宏", action: #selector(menuPlayMacro), key: "p", target: self)
+        playItem.keyEquivalentModifierMask = [.command, .shift]
+        playItem.isEnabled = macro.hasMacro && !macro.isRecording
+        macroMenu.addItem(playItem)
+        let clearItem = menuItem("清除已保存的宏", action: #selector(menuClearMacro), target: self)
+        clearItem.isEnabled = macro.hasMacro && !macro.isRecording
+        macroMenu.addItem(clearItem)
+        if macro.isRecording {
+            macroMenu.addItem(NSMenuItem.separator())
+            let stateItem = menuItem(
+                macro.isPaused
+                    ? "已暂停录制（已录 \(macro.recordedStepCount) 步）"
+                    : "录制中（已录 \(macro.recordedStepCount) 步）",
+                action: nil,
+                target: nil
+            )
+            stateItem.isEnabled = false
+            macroMenu.addItem(stateItem)
+        }
+
         let search = NSMenu(title: "搜索")
         search.addItem(menuItem("查找", action: #selector(menuFind), key: "f", target: self))
         search.addItem(menuItem("查找下一个", action: #selector(menuFindNext), key: "", target: self))
+        let inFilesItem = menuItem("在文件中搜索…", action: #selector(menuGlobalSearch), key: "f", target: self)
+        inFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        search.addItem(inFilesItem)
         search.addItem(NSMenuItem.separator())
 
         // 主题子菜单：亮 / 暗 / 跟随系统
@@ -1660,6 +2098,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let outlineItem = menuItem("文档地图", action: #selector(menuDockOutline), target: self)
         outlineItem.state = dockOrder.contains(.outline) ? .on : .off
         view.addItem(outlineItem)
+        let searchPanelItem = menuItem("搜索结果", action: #selector(menuDockSearch), target: self)
+        searchPanelItem.state = dockOrder.contains(.search) ? .on : .off
+        view.addItem(searchPanelItem)
+        let splitItem = menuItem("分屏编辑", action: #selector(menuToggleSplit), key: "\\", target: self)
+        splitItem.state = isSplit ? .on : .off
+        view.addItem(splitItem)
         let themeItem = menuItem("主题", key: "t")
         themeItem.submenu = themeMenu
         view.addItem(themeItem)
@@ -1703,6 +2147,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             NPMenuBarView.MenuSpec("视图", view, symbol: "eye"),
             NPMenuBarView.MenuSpec("编码", encoding, symbol: "doc.text"),
             NPMenuBarView.MenuSpec("语言", language, symbol: "curlybraces"),
+            NPMenuBarView.MenuSpec(
+                macro.isRecording ? (macro.isPaused ? "宏（已暂停）" : "宏（录制中）") : "宏",
+                macroMenu,
+                symbol: macro.isRecording ? "record.circle.fill" : "record.circle",
+                active: macro.isRecording
+            ),
             NPMenuBarView.MenuSpec("帮助", help, symbol: "questionmark.circle"),
             NPMenuBarView.MenuSpec(
                 "资源管理器 (Cmd+Shift+E)",
@@ -1747,6 +2197,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc private func menuBookmark() { toggleBookmark() }
     @objc private func menuDockDocumentList() { toggleDockPanel(.documentList) }
     @objc private func menuDockOutline() { toggleDockPanel(.outline) }
+    @objc private func menuDockSearch() { toggleDockPanel(.search) }
+    @objc private func menuGlobalSearch() { openGlobalSearch() }
+    @objc private func menuToggleMacro() { toggleMacroRecording() }
+    @objc private func menuToggleMacroPause() { macro.togglePause() }
+    @objc private func menuPlayMacro() { playMacro() }
+    @objc private func menuClearMacro() { clearMacro() }
     @objc private func menuThemeMode(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let mode = NPThemeMode(rawValue: raw) else { return }
         setThemeMode(mode)
