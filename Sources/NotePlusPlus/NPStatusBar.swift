@@ -12,12 +12,16 @@ final class NPStatusBar: NSView {
     private let positionLabel = NSTextField(labelWithString: "")
     private let linesLabel = NSTextField(labelWithString: "")
     private let charsLabel = NSTextField(labelWithString: "")
-    private let endingLabel = NSTextField(labelWithString: "")
+    private let endingLabel = NPStatusClickLabel()
     private let encodingLabel = NPStatusClickLabel()
-    private let languageLabel = NSTextField(labelWithString: "")
+    private let languageLabel = NPStatusClickLabel()
 
     /// 点击编码项时通知外部（标签控制器负责弹出编码列表）
     var onEncodingClick: (() -> Void)?
+    /// 点击换行符项时通知外部（主窗口负责弹出换行符列表）
+    var onLineEndingClick: (() -> Void)?
+    /// 点击语言项时通知外部（主窗口负责弹出语言列表）
+    var onLanguageClick: (() -> Void)?
     /// 路径已复制到剪贴板时通知外部（主窗口负责显示「已复制」提示）
     var onPathCopied: (() -> Void)?
 
@@ -46,6 +50,10 @@ final class NPStatusBar: NSView {
         }
         encodingLabel.toolTip = "点击选择编码"
         encodingLabel.onClick = { [weak self] in self?.onEncodingClick?() }
+        endingLabel.toolTip = "点击选择换行符"
+        endingLabel.onClick = { [weak self] in self?.onLineEndingClick?() }
+        languageLabel.toolTip = "点击选择语言"
+        languageLabel.onClick = { [weak self] in self?.onLanguageClick?() }
         nameLabel.isClickEnabled = false
         nameLabel.onClick = { [weak self] in self?.copyPath() }
         applyTheme()
@@ -122,6 +130,18 @@ final class NPStatusBar: NSView {
     /// 在当前编码文字上方弹出菜单，点击项与编码项左对齐。
     func popUpEncodingMenu(_ menu: NSMenu) {
         let anchor = NSPoint(x: encodingLabel.frame.minX, y: encodingLabel.frame.maxY + 2)
+        menu.popUp(positioning: nil, at: anchor, in: self)
+    }
+
+    /// 在当前换行符文字上方弹出菜单，点击项与换行符项左对齐。
+    func popUpLineEndingMenu(_ menu: NSMenu) {
+        let anchor = NSPoint(x: endingLabel.frame.minX, y: endingLabel.frame.maxY + 2)
+        menu.popUp(positioning: nil, at: anchor, in: self)
+    }
+
+    /// 在当前语言文字上方弹出菜单，点击项与语言项左对齐。
+    func popUpLanguageMenu(_ menu: NSMenu) {
+        let anchor = NSPoint(x: languageLabel.frame.minX, y: languageLabel.frame.maxY + 2)
         menu.popUp(positioning: nil, at: anchor, in: self)
     }
 

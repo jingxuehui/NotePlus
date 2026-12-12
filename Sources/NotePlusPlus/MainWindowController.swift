@@ -190,6 +190,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self, let tab = self.current, !tab.isImageTab else { return }
             self.statusBar.popUpEncodingMenu(tab.makeEncodingMenu())
         }
+        statusBar.onLineEndingClick = { [weak self] in
+            guard let self, let tab = self.current, !tab.isImageTab else { return }
+            self.statusBar.popUpLineEndingMenu(self.makeLineEndingMenu())
+        }
+        statusBar.onLanguageClick = { [weak self] in
+            guard let self, let tab = self.current, !tab.isImageTab else { return }
+            self.statusBar.popUpLanguageMenu(self.makeLanguageMenu())
+        }
         statusBar.onPathCopied = { [weak self] in
             self?.showCopiedToast()
         }
@@ -1677,27 +1685,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         encoding.addItem(NSMenuItem.separator())
         let lineEndingItem = menuItem("换行符")
-        let lineEndingMenu = NSMenu(title: "换行符")
-        for ending in LineEnding.allCases {
-            lineEndingMenu.addItem(menuItem(
-                ending.symbol,
-                action: #selector(menuLineEnding(_:)),
-                target: self,
-                represented: ending.rawValue
-            ))
-        }
-        lineEndingItem.submenu = lineEndingMenu
+        lineEndingItem.submenu = makeLineEndingMenu()
         encoding.addItem(lineEndingItem)
 
-        let language = NSMenu(title: "语言")
-        for value in Language.allCases {
-            language.addItem(menuItem(
-                value.rawValue,
-                action: #selector(menuLanguage(_:)),
-                target: self,
-                represented: value.rawValue
-            ))
-        }
+        let language = makeLanguageMenu()
 
         let settings = NSMenu(title: "设置")
         settings.addItem(menuItem("首选项…", action: #selector(menuPreferences), key: ",", target: self))
@@ -1763,9 +1754,64 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc private func menuZoomIn() { increaseFontSize(1) }
     @objc private func menuZoomOut() { increaseFontSize(-1) }
 
+    /// 换行符菜单：LF / CRLF / CR，当前项打勾；标题栏编码菜单与状态栏共用。
+    private func makeLineEndingMenu() -> NSMenu {
+        let menu = NSMenu(title: "换行符")
+        let current = current?.document.lineEnding
+        for ending in LineEnding.allCases {
+            let item = menuItem(
+                ending.symbol,
+                action: #selector(menuLineEnding(_:)),
+                target: self,
+                represented: ending.rawValue
+            )
+            item.state = ending == current ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    /// 语言菜单：纯文本单独置顶，其余语言按名称首字母归入 A/B/C… 子菜单。
+    /// 标题栏菜单与状态栏语言项共用，切换语言后刷新菜单勾选状态。
+    private func makeLanguageMenu() -> NSMenu {
+        let menu = NSMenu(title: "语言")
+        let current = current?.document.language
+
+        func add(_ language: Language, to target: NSMenu) {
+            let item = menuItem(
+                language.rawValue,
+                action: #selector(menuLanguage(_:)),
+                target: self,
+                represented: language.rawValue
+            )
+            item.state = language == current ? .on : .off
+            target.addItem(item)
+        }
+
+        add(.plainText, to: menu)
+        menu.addItem(.separator())
+
+        let groups = Dictionary(grouping: Language.allCases.filter { $0 != .plainText }) { language in
+            String(language.rawValue.prefix(1)).uppercased()
+        }
+        for letter in groups.keys.sorted() {
+            let submenu = NSMenu(title: letter)
+            let languages = (groups[letter] ?? []).sorted {
+                $0.rawValue.localizedStandardCompare($1.rawValue) == .orderedAscending
+            }
+            for language in languages { add(language, to: submenu) }
+            let groupItem = NSMenuItem(title: letter, action: nil, keyEquivalent: "")
+            groupItem.submenu = submenu
+            menu.addItem(groupItem)
+        }
+        return menu
+    }
+
     @objc private func menuLanguage(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let value = Language(rawValue: raw) else { return }
         setLanguage(value)
+        // 勾选状态随当前标签语言更新
+        menuBar.menus = makeMenus()
     }
 
     @objc private func menuEncoding(_ sender: NSMenuItem) {
@@ -1776,6 +1822,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc private func menuLineEnding(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let value = LineEnding(rawValue: raw) else { return }
         setLineEnding(value)
+        // 勾选状态随当前标签换行符更新
+        menuBar.menus = makeMenus()
     }
 
     @objc private func menuPreferences() {
