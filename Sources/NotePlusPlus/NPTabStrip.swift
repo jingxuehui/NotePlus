@@ -76,7 +76,8 @@ final class NPTabStrip: NSView {
     }
 
     private let cellInsetY: CGFloat = 2
-    private let cellGap: CGFloat = 6
+    /// 标签之间的水平间距（紧凑排布，仅留细缝）
+    private let cellGap: CGFloat = 2
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
