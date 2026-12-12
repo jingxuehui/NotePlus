@@ -12,8 +12,22 @@ struct NPSearchRow {
     let url: URL
     /// 跳转行号（文件头为 1）
     let line: Int
+    /// 命中列号（1 基，文件头为 1）
+    let column: Int
     let title: String
     let detail: String
+}
+
+/// 点选结果后交给主窗口的完整信息：不只是跳转位置，还带上查询词与选项，
+/// 这样打开文件后可以按同一套规则重新计算命中并高亮。
+struct NPSearchSelection {
+    let url: URL
+    let line: Int
+    let column: Int
+    /// true = 点的文件头（整篇命中高亮），false = 点的某一行（只高亮该行命中）
+    let isHeader: Bool
+    let query: String
+    let options: FindOptions
 }
 
 /// 单行：主文本（文件名 / 命中预览）+ 右侧灰色说明（命中数 / 行号）。
@@ -68,8 +82,12 @@ final class NPSearchRowCell: NSView {
 final class NPDockSearchView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     /// 需要发起搜索（已做过输入防抖）
     var onSearch: ((String, FindOptions) -> Void)?
-    /// 点了某条结果：打开文件并跳到对应行
-    var onSelect: ((URL, Int) -> Void)?
+    /// 点了某条结果：打开文件并跳到对应位置
+    var onSelect: ((NPSearchSelection) -> Void)?
+
+    /// 当前结果对应的查询词与选项（点选时回传给主窗口，用于重新计算命中高亮）
+    private var activeQuery = ""
+    private var activeOptions: FindOptions = []
 
     private let field = NPFindField(placeholder: "在文件中搜索", showsOptions: true,
                                    tip: "跨文件搜索：输入后自动搜索，回车立即搜索")
@@ -148,7 +166,9 @@ final class NPDockSearchView: NSView, NSTableViewDataSource, NSTableViewDelegate
     }
 
     /// 载入一次搜索的结果（按文件分组，文件头 + 命中行）
-    func show(_ summary: FileSearchSummary, query: String) {
+    func show(_ summary: FileSearchSummary, query: String, options: FindOptions) {
+        activeQuery = query
+        activeOptions = options
         var built: [NPSearchRow] = []
         var order: [URL] = []
         var grouped: [URL: [FileSearchMatch]] = [:]
@@ -168,15 +188,15 @@ final class NPDockSearchView: NSView, NSTableViewDataSource, NSTableViewDelegate
                     if !relative.isEmpty { detail = relative }
                 }
             }
-            built.append(NPSearchRow(kind: .header, url: url, line: 1, title: name, detail: detail))
+            built.append(NPSearchRow(kind: .header, url: url, line: 1, column: 1,
+                                     title: name, detail: detail))
             for match in matches {
-                built.append(NPSearchRow(kind: .match, url: url, line: match.line,
+                built.append(NPSearchRow(kind: .match, url: url, line: match.line, column: match.column,
                                          title: match.preview, detail: "行 \(match.line)"))
             }
         }
         rows = built
         tableView.reloadData()
-        _ = query
         var status = "\(summary.hitFiles) 个文件 · \(summary.matches.count) 处"
         if summary.isTruncated { status += "（结果已截断）" }
         status += String(format: " · %.2fs", summary.elapsed)
@@ -240,11 +260,21 @@ final class NPDockSearchView: NSView, NSTableViewDataSource, NSTableViewDelegate
         return cell
     }
 
+    /// 选中态与文档列表一致：强调色淡底圆角框，不用系统蓝底（蓝底下深色文字几乎看不清）
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        NPDockTableRowView()
+    }
+
     @objc private func rowClicked() {
         let index = tableView.clickedRow
         guard rows.indices.contains(index) else { return }
         let item = rows[index]
-        onSelect?(item.url, item.line)
+        onSelect?(NPSearchSelection(url: item.url,
+                                    line: item.line,
+                                    column: item.column,
+                                    isHeader: item.kind == .header,
+                                    query: activeQuery,
+                                    options: activeOptions))
     }
 
     // MARK: - 布局

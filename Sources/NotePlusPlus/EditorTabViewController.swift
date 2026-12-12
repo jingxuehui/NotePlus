@@ -152,11 +152,10 @@ final class EditorTabViewController: NSViewController {
             self.refreshStatistics()
             self.updateStatus()
             self.onContentChange?(self)
-            // 文本变化后旧的匹配位置已失效，先清掉高亮，下次查找时重建
-            if !self.findBar.isHidden {
-                self.engine.clearSearchHighlights()
-                self.findResultsDirty = true
-            }
+            // 文本变化后旧的匹配位置已失效，先清掉高亮（查找栏/全局搜索结果都一样），
+            // 下次查找或重新点选结果时再重建
+            if !self.findBar.isHidden { self.findResultsDirty = true }
+            self.engine.clearSearchHighlights()
         }
         // 大文件的行首缓存在后台算完后，行数才知道，这里补刷一次状态栏
         engine.onLineStartsUpdated = { [weak self] in
@@ -703,6 +702,50 @@ final class EditorTabViewController: NSViewController {
     }
 
     /// 恢复光标到指定行列（引擎没有反查 API，这里按行起点遍历文本）
+    /// 全局搜索结果定位：按查找栏同一套规则重新计算命中并高亮，再把光标落到命中处。
+    /// - allMatches = true（点文件头）：整篇命中都高亮，当前匹配取目标行上的那处
+    /// - allMatches = false（点命中行）：只高亮该行上的命中
+    func highlightSearchResults(query: String, options: FindOptions,
+                               line: Int, column: Int, allMatches: Bool) {
+        guard !isImageTab, !isLoadingContent, !query.isEmpty else { return }
+        let text = engine.text as NSString
+        // 超大文档全文重扫会卡界面（这类文件在全局搜索里本来也会被跳过），这里不处理
+        guard text.length > 0, text.length <= 8 * 1024 * 1024 else { return }
+        let matches = engine.findAll(query, options: options)
+        guard !matches.isEmpty else { return }
+        let target = Self.lineRange(line: line, in: text)
+        let lineEnd = max(NSMaxRange(target), target.location + 1)
+        let onLine = matches.filter { $0.location >= target.location && $0.location < lineEnd }
+        let caret = target.location + max(column - 1, 0)
+        // 优先取光标所在位置的那处命中，其次该行第一处，再次整篇里目标行之后的第一处
+        let atCaret = onLine.first { caret >= $0.location && caret <= NSMaxRange($0) }
+        let current = atCaret ?? onLine.first
+            ?? matches.first { $0.location >= target.location }
+            ?? matches[0]
+        if allMatches {
+            engine.setSearchHighlights(matches, current: current)
+        } else {
+            engine.setSearchHighlights(onLine.isEmpty ? [current] : onLine, current: current)
+        }
+        engine.scrollToRange(current)
+        // 光标落到命中起点（零宽选区），状态栏行列随之更新；不选中以免盖住高亮底色
+        engine.selectedRange = NSRange(location: current.location, length: 0)
+    }
+
+    /// 1 基行号 → 该行的字符范围（含行尾换行），越界时退到末行
+    private static func lineRange(line: Int, in text: NSString) -> NSRange {
+        guard text.length > 0 else { return NSRange(location: 0, length: 0) }
+        var location = 0
+        var current = 1
+        while location < text.length {
+            let range = text.lineRange(for: NSRange(location: location, length: 0))
+            if current == line || range.length == 0 { return range }
+            current += 1
+            location = range.upperBound
+        }
+        return text.lineRange(for: NSRange(location: max(text.length - 1, 0), length: 0))
+    }
+
     func restoreCursor(line: Int, column: Int) {
         guard !isImageTab else { return }
         // 大文件不逐个换行定位（会很慢），直接回到开头

@@ -1357,17 +1357,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self.dock.searchView.setStatus("这里没有可搜索的文本文件")
                     return
                 }
-                self.dock.searchView.show(summary, query: query)
+                self.dock.searchView.show(summary, query: query, options: options)
             }
         }
     }
 
-    /// 点击搜索结果：打开文件并跳到命中行
-    private func openSearchResult(url: URL, line: Int) {
-        openFile(url)
-        guard let tab = tabs.first(where: { $0.document.fileURL == url }) else { return }
+    /// 点击搜索结果：打开文件、跳到命中位置，并按当前查询条件高亮命中
+    private func openSearchResult(_ selection: NPSearchSelection) {
+        openFile(selection.url)
+        guard let tab = tabs.first(where: { $0.document.fileURL == selection.url }) else { return }
         select(tab: tab)
-        tab.restoreCursor(line: line, column: 1)
+        tab.highlightSearchResults(query: selection.query,
+                                    options: selection.options,
+                                    line: selection.line,
+                                    column: selection.column,
+                                    allMatches: selection.isHeader)
         tab.engine.focus()
     }
 
@@ -1405,8 +1409,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         dock.searchView.onSearch = { [weak self] query, options in
             self?.runGlobalSearch(query: query, options: options)
         }
-        dock.searchView.onSelect = { [weak self] url, line in
-            self?.openSearchResult(url: url, line: line)
+        dock.searchView.onSelect = { [weak self] selection in
+            self?.openSearchResult(selection)
         }
     }
 
@@ -1988,7 +1992,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             NPToolBarView.Item("arrow.up.arrow.down", "行排序", #selector(menuSortLines), separated: true),
             NPToolBarView.Item("increase.indent", "显示缩进参考线", #selector(menuIndentGuides), active: indentGuides),
             NPToolBarView.Item("arrow.turn.down.left", "自动换行", #selector(menuToggleEditorWrap), active: editorWrap),
-            NPToolBarView.Item("doc.text.magnifyingglass", "在文件中搜索 (Cmd+Shift+F)", #selector(menuGlobalSearch), separated: true),
+            NPToolBarView.Item("doc.text.magnifyingglass", "在文件中搜索 (Cmd+Shift+F)", #selector(menuToggleSearchPanel), separated: true, active: dockOrder.contains(.search)),
             NPToolBarView.Item("rectangle.split.2x1", "分屏编辑 (Cmd+\\)", #selector(menuToggleSplit), active: isSplit),
             NPToolBarView.Item("list.bullet.rectangle", "文档列表", #selector(menuDockDocumentList), separated: true, active: dockOrder.contains(.documentList)),
             NPToolBarView.Item("list.bullet.indent", "文档地图", #selector(menuDockOutline), active: dockOrder.contains(.outline)),
@@ -2199,6 +2203,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @objc private func menuDockOutline() { toggleDockPanel(.outline) }
     @objc private func menuDockSearch() { toggleDockPanel(.search) }
     @objc private func menuGlobalSearch() { openGlobalSearch() }
+
+    /// 工具栏放大镜按钮：面板已开则关掉，未开则打开并聚焦搜索框（按钮高亮跟随面板状态）
+    @objc private func menuToggleSearchPanel() {
+        if dockOrder.contains(.search) {
+            setDockPanel(.search, visible: false)
+        } else {
+            openGlobalSearch()
+        }
+    }
     @objc private func menuToggleMacro() { toggleMacroRecording() }
     @objc private func menuToggleMacroPause() { macro.togglePause() }
     @objc private func menuPlayMacro() { playMacro() }

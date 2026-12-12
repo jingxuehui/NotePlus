@@ -385,7 +385,7 @@ final class NPDocumentListView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        DockDocumentTableRowView()
+        NPDockTableRowView()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -395,8 +395,9 @@ final class NPDocumentListView: NSView, NSTableViewDataSource, NSTableViewDelega
     }
 }
 
-/// 文档列表的行视图：选中高亮用主题强调色（不用系统的蓝色），样式与资源管理器一致
-private final class DockDocumentTableRowView: NSTableRowView {
+/// 停靠面板统一的行视图：选中高亮用主题强调色淡底 + 描边（不用系统蓝底），
+/// 文档列表与搜索结果共用，保证点选后文字依然清晰可读。
+final class NPDockTableRowView: NSTableRowView {
     override var isEmphasized: Bool {
         get { true }
         set { }
