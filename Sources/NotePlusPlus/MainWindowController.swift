@@ -109,6 +109,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// 跨文件搜索的请求序号：旧请求晚到时直接丢弃
     private var searchGeneration = 0
 
+    // MARK: - 更新检查
+
+    /// 更新中心覆盖层（打开期间盖在内容区最上层）
+    private var updateCenter: NPUpdateCenterView?
+    /// 更新中心的 Esc 监听
+    private var updateCenterMonitor: Any?
+    /// 远端是否存在比当前版本新的正式版（标题栏按钮强调色提示）
+    private var updateAvailable = false
+
     init() {
         let session = SessionStore.shared
         // 恢复上次的外观模式（亮 / 暗 / 跟随系统）
@@ -2173,6 +2182,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 onTap: { [weak self] in self?.cycleThemeMode() }
             ),
             NPMenuBarView.MenuSpec(
+                updateButtonTitle,
+                symbol: updateAvailable ? "arrow.down.circle.fill" : "arrow.down.circle",
+                iconOnly: true,
+                active: updateAvailable,
+                onTap: { [weak self] in self?.showUpdateCenter() }
+            ),
+            NPMenuBarView.MenuSpec(
                 "设置",
                 settings,
                 symbol: "gearshape",
@@ -2311,6 +2327,54 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         settingsController?.showWindow(nil)
         settingsController?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - 更新中心
+
+    /// 标题栏更新按钮的悬停提示
+    private var updateButtonTitle: String {
+        if updateCenter != nil { return "更新中心（已打开）" }
+        return updateAvailable ? "有可用更新（打开更新中心）" : "检查更新"
+    }
+
+    /// 打开更新中心：覆盖层自动拉取 Gitee 上的 Release 列表并渲染
+    private func showUpdateCenter() {
+        guard let content = window?.contentView else { return }
+        hideUpdateCenter()
+        let view = NPUpdateCenterView(frame: content.bounds)
+        view.autoresizingMask = [.width, .height]
+        view.onClose = { [weak self] in self?.hideUpdateCenter() }
+        view.onReleasesChanged = { [weak self] releases in
+            guard let self else { return }
+            // 只用真实 Release 判断是否有更新，避免误报
+            let latest = releases.first { !$0.isPrerelease } ?? releases.first
+            self.updateAvailable = latest.map {
+                NPUpdater.isNewer($0.version, than: NPUpdater.currentVersion)
+            } ?? false
+            self.menuBar.menus = self.makeMenus()
+        }
+        content.addSubview(view)
+        view.animateIn()
+        updateCenter = view
+        // Esc 关闭（覆盖层不是第一响应者，用本地事件监听兜住）
+        updateCenterMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.updateCenter != nil, event.keyCode == 53 else { return event }
+            self.hideUpdateCenter()
+            return nil
+        }
+        menuBar.menus = makeMenus()
+        view.load()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func hideUpdateCenter() {
+        if let monitor = updateCenterMonitor {
+            NSEvent.removeMonitor(monitor)
+            updateCenterMonitor = nil
+        }
+        updateCenter?.removeFromSuperview()
+        updateCenter = nil
+        menuBar.menus = makeMenus()
     }
 
     @objc private func menuAbout() {

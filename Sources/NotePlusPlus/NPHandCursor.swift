@@ -14,6 +14,8 @@ class NPHandCursorButton: NSButton {
         get { customHoverColor ?? NPTheme.palette.hoverHighlight }
         set { customHoverColor = newValue }
     }
+    /// 是否绘制悬停底色（纯文字分页等不需要底色时置 false）
+    var showsHoverHighlight = true
     /// 悬停底色圆角
     var hoverCornerRadius: CGFloat = 6
     /// 高亮块相对按钮 frame 的内缩（工具栏图标按钮留 2pt 边距更接近参考图的小方块）
@@ -61,7 +63,7 @@ class NPHandCursorButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        guard isEnabled, hoverHighlightColor != nil else { return }
+        guard showsHoverHighlight, isEnabled, hoverHighlightColor != nil else { return }
         if !isHovered {
             isHovered = true
             needsDisplay = true
@@ -85,7 +87,7 @@ class NPHandCursorButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if isHovered, isEnabled, let color = hoverHighlightColor {
+        if isHovered, showsHoverHighlight, isEnabled, let color = hoverHighlightColor {
             let palette = NPTheme.palette
             let rect = bounds.insetBy(dx: hoverInsetDx, dy: hoverInsetDy)
             let path = NSBezierPath(roundedRect: rect, xRadius: hoverCornerRadius, yRadius: hoverCornerRadius)

@@ -90,6 +90,10 @@ public struct SessionSnapshot: Codable {
     public var dockWidth: Double?
     /// 窗口位置与大小 [x, y, width, height]
     public var windowFrame: [Double]?
+    /// 更新中心里「忽略此版本」记住的版本号（tag，缺省为空 = 不忽略）
+    public var ignoredUpdateVersion: String? = nil
+    /// 更新中心的更新源（gitee / github，缺省 gitee）
+    public var updateSource: String? = nil
 
     public init(records: [SessionRecord] = [], activeIndex: Int = 0, themeName: String = "浅色", fontSize: Double = 13, tabWidth: Int = 4, indentGuides: Bool? = true, appearanceMode: String? = "system", cornerRadius: Double? = 6, quitOnClose: Bool? = true, editorWrap: Bool? = true, fontSmooth: Bool? = true, colorTheme: String? = nil, uiScale: Double? = nil, uiFontName: String? = nil, language: String? = nil, windowFrame: [Double]? = nil) {
         self.records = records
@@ -160,6 +164,28 @@ public final class SessionStore {
     }
     public var language: String { snapshot.language ?? "zh-CN" }
     public var windowFrame: [Double]? { snapshot.windowFrame }
+    /// 已忽略的更新版本（tag）
+    public var ignoredUpdateVersion: String? {
+        let value = snapshot.ignoredUpdateVersion
+        return (value?.isEmpty == false) ? value : nil
+    }
+
+    /// 更新源（gitee / github）
+    public var updateSource: String { snapshot.updateSource ?? "gitee" }
+
+    public func setUpdateSource(_ value: String) {
+        guard snapshot.updateSource != value else { return }
+        snapshot.updateSource = value
+        flush()
+    }
+
+    /// 记住 / 清除「忽略此版本」
+    public func setIgnoredUpdateVersion(_ version: String?) {
+        let value = (version?.isEmpty == false) ? version : nil
+        guard snapshot.ignoredUpdateVersion != value else { return }
+        snapshot.ignoredUpdateVersion = value
+        flush()
+    }
 
     public func update(records: [SessionRecord], activeIndex: Int, themeName: String, fontSize: Double, tabWidth: Int, indentGuides: Bool = true, appearanceMode: String = "system", cornerRadius: Double? = nil, quitOnClose: Bool? = nil, editorWrap: Bool? = nil, fontSmooth: Bool? = nil, colorTheme: String? = nil, uiScale: Double? = nil, uiFontName: String? = nil, language: String? = nil, explorerPath: String? = nil, showExplorer: Bool? = nil, explorerWidth: Double? = nil, tabWrap: Bool? = nil, dockPanels: String? = nil, dockWidth: Double? = nil, windowFrame: [Double]? = nil) {
         snapshot.records = records
