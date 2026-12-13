@@ -116,7 +116,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// 更新中心的 Esc 监听
     private var updateCenterMonitor: Any?
     /// 远端是否存在比当前版本新的正式版（标题栏按钮强调色提示）
-    private var updateAvailable = true
+    private var updateAvailable = false
 
     init() {
         let session = SessionStore.shared
