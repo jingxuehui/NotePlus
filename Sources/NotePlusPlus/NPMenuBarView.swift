@@ -18,17 +18,24 @@ final class NPMenuBarView: NSView {
         let image: NSImage?
         /// 开关型图标按钮的开启状态：开启时用强调色高亮（如标题栏的资源管理器按钮）
         let active: Bool
+        /// 强调胶囊样式：强调色填充、白色图标与文字（如「有可用更新」按钮）
+        let prominent: Bool
+        /// 强调胶囊按钮上显示的简短文字（如「更新」），为空时回退到 title
+        let badgeTitle: String?
         /// 直接点击执行的闭包（不弹菜单），如主题循环切换
         let onTap: (() -> Void)?
 
         init(_ title: String, _ menu: NSMenu? = nil, symbol: String? = nil, iconOnly: Bool = false,
-             image: NSImage? = nil, active: Bool = false, onTap: (() -> Void)? = nil) {
+             image: NSImage? = nil, active: Bool = false, prominent: Bool = false,
+             badgeTitle: String? = nil, onTap: (() -> Void)? = nil) {
             self.title = title
             self.menu = menu
             self.symbol = symbol
             self.iconOnly = iconOnly
             self.image = image
             self.active = active
+            self.prominent = prominent
+            self.badgeTitle = badgeTitle
             self.onTap = onTap
         }
     }
@@ -93,7 +100,7 @@ final class NPMenuBarView: NSView {
 
         var right = bounds.width - 8
         for button in buttons.reversed() where button.isIconOnly {
-            let width = NPUI.scaled(26)
+            let width = button.preferredIconWidth
             right -= width
             button.frame = NSRect(x: right, y: y, width: width, height: buttonHeight)
             right -= 4
@@ -121,7 +128,8 @@ final class NPMenuBarView: NSView {
         for (index, spec) in menus.enumerated() {
             let button = NPMenuButton(title: spec.title, symbol: spec.symbol,
                                       iconOnly: spec.iconOnly, image: spec.image,
-                                      active: spec.active)
+                                      active: spec.active, prominent: spec.prominent,
+                                      badgeTitle: spec.badgeTitle)
             button.tag = index
             button.target = self
             button.action = #selector(handleButtonTap(_:))
@@ -156,6 +164,15 @@ private final class NPMenuButton: NSButton {
     let isIconOnly: Bool
     /// 开关型按钮是否处于开启状态
     var isActive: Bool
+    /// 强调胶囊样式（强调色底 + 白字）
+    let isProminent: Bool
+
+    /// 纯图标按钮占位宽度；强调胶囊按图标 + 文字实际宽度撑开
+    var preferredIconWidth: CGFloat {
+        guard isProminent else { return NPUI.scaled(26) }
+        let textWidth = NSAttributedString(string: title, attributes: [.font: NPUI.font(13)]).size().width
+        return NPUI.scaled(26) + textWidth + NPUI.scaled(6)
+    }
 
     /// 主题变化时换色
     func applyPalette(_ palette: NPPalette) {
@@ -164,26 +181,27 @@ private final class NPMenuButton: NSButton {
     }
 
     init(title: String, symbol: String?, iconOnly: Bool = false, image customImage: NSImage? = nil,
-         active: Bool = false) {
+         active: Bool = false, prominent: Bool = false, badgeTitle: String? = nil) {
         self.isIconOnly = iconOnly
         self.isActive = active
+        self.isProminent = prominent
         super.init(frame: .zero)
-        self.title = iconOnly ? "" : title
+        self.title = prominent ? (badgeTitle ?? title) : (iconOnly ? "" : title)
         font = NPUI.font(13)
         bezelStyle = .inline
         isBordered = false
         alignment = .center
         wantsLayer = true
-        layer?.cornerRadius = 3
+        layer?.cornerRadius = prominent ? NPUI.scaled(5) : 3
         if let customImage {
             image = customImage
-            imagePosition = iconOnly ? .imageOnly : .imageLeading
+            imagePosition = iconOnly && !prominent ? .imageOnly : .imageLeading
             imageScaling = .scaleProportionallyDown
             imageHugsTitle = true
         } else if let symbol, let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
             let config = NSImage.SymbolConfiguration(pointSize: iconOnly ? 12 : 11, weight: .regular)
             image = icon.withSymbolConfiguration(config) ?? icon
-            imagePosition = iconOnly ? .imageOnly : .imageLeading
+            imagePosition = iconOnly && !prominent ? .imageOnly : .imageLeading
             imageScaling = .scaleProportionallyDown
             // 收紧图标与文字间距
             imageHugsTitle = true
@@ -197,6 +215,21 @@ private final class NPMenuButton: NSButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
 
     private func applyStyle(highlighted: Bool) {
+        if isProminent {
+            // 强调胶囊：强调色填充 + 高对比文字，悬停时略加深
+            let fill = highlighted
+                ? palette.menuHoverFill.blended(withFraction: 0.16, of: .black) ?? palette.menuHoverFill
+                : palette.menuHoverFill
+            layer?.backgroundColor = fill.cgColor
+            let color = palette.menuHoverText
+            attributedTitle = NSAttributedString(string: title, attributes: [
+                .foregroundColor: color,
+                .font: NPUI.font(13, .medium)
+            ])
+            contentTintColor = color
+            return
+        }
+
         let color: NSColor
         if highlighted {
             color = palette.menuHoverText

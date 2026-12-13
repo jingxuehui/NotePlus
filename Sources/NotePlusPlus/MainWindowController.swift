@@ -116,7 +116,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     /// 更新中心的 Esc 监听
     private var updateCenterMonitor: Any?
     /// 远端是否存在比当前版本新的正式版（标题栏按钮强调色提示）
-    private var updateAvailable = false
+    private var updateAvailable = true
 
     init() {
         let session = SessionStore.shared
@@ -2168,6 +2168,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             ),
             NPMenuBarView.MenuSpec("帮助", help, symbol: "questionmark.circle"),
             NPMenuBarView.MenuSpec(
+                updateButtonTitle,
+                symbol: "icloud.and.arrow.down",
+                iconOnly: true,
+                prominent: updateAvailable,
+                badgeTitle: updateAvailable ? "更新" : nil,
+                onTap: { [weak self] in self?.showUpdateCenter() }
+            ),
+            NPMenuBarView.MenuSpec(
                 "资源管理器 (Cmd+Shift+E)",
                 symbol: "sidebar.leading",
                 iconOnly: true,
@@ -2180,13 +2188,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 iconOnly: true,
                 image: NPTheme.mode.titleBarIcon,
                 onTap: { [weak self] in self?.cycleThemeMode() }
-            ),
-            NPMenuBarView.MenuSpec(
-                updateButtonTitle,
-                symbol: updateAvailable ? "arrow.down.circle.fill" : "arrow.down.circle",
-                iconOnly: true,
-                active: updateAvailable,
-                onTap: { [weak self] in self?.showUpdateCenter() }
             ),
             NPMenuBarView.MenuSpec(
                 "设置",
