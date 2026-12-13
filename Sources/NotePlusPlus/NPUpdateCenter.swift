@@ -5,7 +5,7 @@ import NotePlusCore
 ///
 /// 覆盖在主窗口内容之上（半透明遮罩 + 居中卡片），结构：
 /// 标题「更新中心」+ 可用更新徽标 + 关闭 → 分页「NotePlus+ / 更新日志」→
-/// 可滚动正文（版本状态、更新说明、历史版本、各版本日志）→ 底部操作（忽略 / 打开下载页 / 下载并安装）。
+/// 可滚动正文（版本状态、更新说明、历史版本、各版本日志）→ 底部操作（忽略 / 打开下载页 / 下载并更新）。
 final class NPUpdateCenterView: NSView {
     /// 关闭（点 ×、按 Esc、点遮罩空白处）
     var onClose: (() -> Void)?
@@ -155,7 +155,7 @@ final class NPUpdateCenterView: NSView {
 
         configureFooterButton(ignoreButton, title: "忽略此版本", role: .ghost)
         configureFooterButton(pageButton, title: "打开下载页", role: .neutral)
-        configureFooterButton(primaryButton, title: "下载并安装", role: .primary)
+        configureFooterButton(primaryButton, title: "下载并更新", role: .primary)
         ignoreButton.onSelect = { [weak self] in self?.ignoreCurrent() }
         pageButton.onSelect = { [weak self] in self?.openDownloadPage() }
         primaryButton.onSelect = { [weak self] in self?.primaryAction() }
@@ -377,7 +377,7 @@ final class NPUpdateCenterView: NSView {
             primaryButton.title = "前往下载"
             primaryButton.isDisabled = false
         } else {
-            primaryButton.title = "下载并安装"
+            primaryButton.title = "下载并更新"
             primaryButton.isDisabled = false
         }
 
@@ -389,10 +389,14 @@ final class NPUpdateCenterView: NSView {
         }
 
         // 左侧留白处补一条说明，避免底栏显得空旷
-        if downloadedURL != nil {
-            footerHint.stringValue = "下载完成，挂载后拖入「应用程序」即可更新。"
+        if downloading {
+            footerHint.stringValue = "正在下载，完成后自动替换应用并重启。"
+        } else if downloadedURL != nil {
+            footerHint.stringValue = "自动安装未启动，可打开镜像手动安装。"
         } else if hasUpdate, let newest {
-            footerHint.stringValue = "最新版 \(newest.tag) · \(Self.dateText(newest.publishedAt, fallback: "见发布页"))"
+            footerHint.stringValue = NPAppInstaller.isAvailable
+                ? "最新版 \(newest.tag) · 下载后自动重启完成更新"
+                : "最新版 \(newest.tag) · 先安装到「应用程序」才能一键更新"
         } else {
             footerHint.stringValue = "打开更新中心时才会检查新版本"
         }
@@ -933,6 +937,38 @@ final class NPUpdateCenterView: NSView {
             return
         }
         guard !downloading else { return }
+        guard NPAppInstaller.isAvailable else {
+            presentCannotInstallInPlace()
+            return
+        }
+        confirmInstall(release)
+    }
+
+    /// 更新会替换当前应用包并重启，先让用户确认一次
+    private func confirmInstall(_ release: NPUpdater.Release) {
+        let alert = NSAlert()
+        alert.messageText = "更新到 \(release.version) 并重新启动？"
+        let target = NPAppInstaller.currentAppURL?.path ?? "当前应用"
+        alert.informativeText = """
+        \(release.tag) 会下载到「下载」文件夹，随后自动替换应用并重新启动，不用再手动打开 dmg。
+
+        安装位置：\(target)
+        """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "下载并更新")
+        alert.addButton(withTitle: "取消")
+        let handle: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.downloadAndInstall(release)
+        }
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handle)
+        } else {
+            handle(alert.runModal())
+        }
+    }
+
+    private func downloadAndInstall(_ release: NPUpdater.Release) {
         downloading = true
         progress = 0
         downloadedURL = nil
@@ -946,15 +982,42 @@ final class NPUpdateCenterView: NSView {
             self.downloading = false
             switch result {
             case .success(let url):
-                self.downloadedURL = url
-                self.render()
-                // 挂载 dmg，用户把应用拖进「应用程序」即可完成替换
-                NSWorkspace.shared.open(url)
+                do {
+                    // 脚本会等本进程退出后替换应用包，所以这里直接退出即可
+                    try NPAppInstaller.start(dmgURL: url)
+                    NSApp.terminate(nil)
+                } catch {
+                    // 自动安装没起来：保留已下载的镜像，按钮变成「打开安装镜像」手动兜底
+                    self.downloadedURL = url
+                    self.render()
+                    self.present(error: error.localizedDescription)
+                }
             case .failure(let error):
                 self.render()
                 self.present(error: error.localizedDescription)
             }
         })
+    }
+
+    /// 裸可执行文件或目录不可写时，退回手动安装
+    private func presentCannotInstallInPlace() {
+        let alert = NSAlert()
+        alert.messageText = "当前无法自动更新"
+        alert.informativeText = """
+        自动更新需要以 .app 方式运行，且所在目录可写。请先用 dmg 把 NotePlus+ 安装到「应用程序」，之后就能一键更新。
+        """
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "打开下载页")
+        alert.addButton(withTitle: "取消")
+        let handle: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .alertFirstButtonReturn else { return }
+            NSWorkspace.shared.open(self.source.releasesPageURL)
+        }
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handle)
+        } else {
+            handle(alert.runModal())
+        }
     }
 
     /// 下载进度只刷新进度条与底栏，避免整页重建造成闪烁

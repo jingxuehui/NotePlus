@@ -231,6 +231,212 @@ final class NPUpdater {
     }
 }
 
+// MARK: - 原地安装（重启并更新）
+
+/// 重启更新：把下载好的 dmg 交给后台脚本，等主进程退出后挂载、替换 .app、重新打开。
+/// 因此第一次用 dmg 拖进「应用程序」之后，后续更新点按钮即可完成，不需要再手动处理 dmg。
+enum NPAppInstaller {
+    enum InstallError: LocalizedError {
+        case notAppBundle
+        case notWritable(String)
+        case dmgMountFailed(String)
+        case appNotFoundInImage
+        case scriptFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notAppBundle:
+                return "当前不是以 .app 方式运行，无法原地替换；请先用 dmg 安装到「应用程序」"
+            case .notWritable(let path):
+                return "没有写入权限：\(path)，请把 NotePlus+ 放进「应用程序」后再更新"
+            case .dmgMountFailed(let reason):
+                return "无法挂载安装镜像：\(reason)"
+            case .appNotFoundInImage:
+                return "安装镜像里没有找到 .app"
+            case .scriptFailed(let reason):
+                return "无法启动更新脚本：\(reason)"
+            }
+        }
+    }
+
+    /// 当前运行的应用包（裸可执行文件返回 nil，此时只能手动安装）
+    static var currentAppURL: URL? {
+        let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        return bundle.pathExtension.lowercased() == "app" ? bundle : nil
+    }
+
+    /// 下载 + 替换 + 重启是否可用（.app 运行且所在目录可写）
+    static var isAvailable: Bool {
+        guard let app = currentAppURL else { return false }
+        return FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path)
+    }
+
+    /// 启动后台更新脚本并立即返回；调用方随后应退出应用。
+    /// 脚本会等待本进程结束再动应用包，避免替换正在运行的二进制。
+    static func start(dmgURL: URL) throws {
+        guard let target = currentAppURL else { throw InstallError.notAppBundle }
+        let parent = target.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: parent.path) else {
+            throw InstallError.notWritable(target.path)
+        }
+        // 先在当前进程里挂载一次，镜像损坏或没有 .app 时立刻报错，免得退出后才发现
+        try validateImage(dmgURL)
+
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: workDirectory, withIntermediateDirectories: true)
+        let script = workDirectory.appendingPathComponent("install-update.sh")
+        try scriptText.write(to: script, atomically: true, encoding: .utf8)
+        let log = workDirectory.appendingPathComponent("install-update.log")
+        if !fileManager.fileExists(atPath: log.path) {
+            _ = fileManager.createFile(atPath: log.path, contents: nil)
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [
+            script.path,
+            dmgURL.path,
+            target.path,
+            String(ProcessInfo.processInfo.processIdentifier),
+            log.path
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            throw InstallError.scriptFailed(error.localizedDescription)
+        }
+    }
+
+    /// 更新脚本与日志放在应用数据目录，方便出问题时排查
+    private static var workDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("NotePlusPlus/update", isDirectory: true)
+    }
+
+    /// 挂载一次镜像确认能用，然后立刻卸载
+    private static func validateImage(_ dmgURL: URL) throws {
+        let mountPoint = FileManager.default.temporaryDirectory
+            .appendingPathComponent("noteplus-update-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+        let attach = run("/usr/bin/hdiutil", [
+            "attach", dmgURL.path,
+            "-nobrowse", "-readonly", "-noautoopen", "-quiet",
+            "-mountpoint", mountPoint.path
+        ])
+        defer {
+            _ = run("/usr/bin/hdiutil", ["detach", mountPoint.path, "-quiet"])
+            try? FileManager.default.removeItem(at: mountPoint)
+        }
+        guard attach.status == 0 else {
+            let reason = attach.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw InstallError.dmgMountFailed(reason.isEmpty ? "hdiutil 退出码 \(attach.status)" : reason)
+        }
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: mountPoint,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        guard contents.contains(where: { $0.pathExtension.lowercased() == "app" }) else {
+            throw InstallError.appNotFoundInImage
+        }
+    }
+
+    private static func run(_ executable: String, _ arguments: [String]) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    /// 后台脚本：等主进程退出 → 挂载 dmg → 用新 .app 替换旧包 → 重新打开
+    private static let scriptText = #"""
+    #!/bin/bash
+    # NotePlus+ 更新脚本，由应用在点击「下载并安装」时生成
+    # 参数：<dmg> <目标 .app> <进程号> <日志>
+    dmg="$1"
+    target="$2"
+    pid="$3"
+    log="$4"
+
+    exec >>"$log" 2>&1
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] 开始更新：$target"
+
+    # 等应用真正退出，最多 60 秒
+    for _ in $(seq 1 600); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "应用未退出，放弃更新"
+        exit 7
+    fi
+
+    mount_point="$(/usr/bin/mktemp -d /tmp/noteplus-update.XXXXXX)" || exit 1
+    cleanup() {
+        /usr/bin/hdiutil detach "$mount_point" -quiet >/dev/null 2>&1
+        /bin/rmdir "$mount_point" 2>/dev/null
+    }
+    trap cleanup EXIT
+
+    if ! /usr/bin/hdiutil attach "$dmg" -nobrowse -readonly -noautoopen -mountpoint "$mount_point" -quiet; then
+        echo "挂载失败"
+        exit 2
+    fi
+
+    source_app=""
+    for candidate in "$mount_point"/*.app; do
+        if [ -d "$candidate" ]; then source_app="$candidate"; break; fi
+    done
+    if [ -z "$source_app" ]; then
+        echo "镜像中没有 .app"
+        exit 3
+    fi
+
+    staged="$target.new-$pid"
+    backup="$target.old-$pid"
+    /bin/rm -rf "$staged" "$backup"
+    if ! /usr/bin/ditto "$source_app" "$staged"; then
+        echo "复制新版本失败"
+        exit 4
+    fi
+    /usr/bin/xattr -dr com.apple.quarantine "$staged" >/dev/null 2>&1
+
+    if ! /bin/mv "$target" "$backup"; then
+        echo "无法替换：$target 不可写"
+        /bin/rm -rf "$staged"
+        exit 5
+    fi
+    if ! /bin/mv "$staged" "$target"; then
+        echo "移入新版本失败，已回滚"
+        /bin/mv "$backup" "$target"
+        exit 6
+    fi
+
+    if /usr/bin/open "$target"; then
+        /bin/rm -rf "$backup"
+        echo "更新完成"
+    else
+        echo "打开新版本失败，已回滚"
+        /bin/rm -rf "$target"
+        /bin/mv "$backup" "$target"
+        /usr/bin/open "$target"
+    fi
+    """#
+}
+
 /// dmg 下载器：URLSessionDownloadTask + 进度回调，完成后移动到「下载」目录。
 private final class NPDownloader: NSObject, URLSessionDownloadDelegate {
     private var session: URLSession?

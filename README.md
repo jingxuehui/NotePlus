@@ -26,6 +26,9 @@
 - 查找结果高亮：全部匹配浅黄底（暗色主题为暗琥珀），当前匹配更深的琥珀色；用 `NSLayoutManager` 临时属性绘制（`EditorEngine.setSearchHighlights`），不污染语法高亮的 textStorage 属性、也不进撤销栈，关闭查找栏或改动文本即清除。
 - 查找时不动编辑器选区、不抢焦点：跳转匹配只调用 `EditorEngine.scrollToRange`（仅滚动到可见），因此光标始终留在查找输入框、编辑器里不会冒出插入点，状态栏的行列也不会被跳转改动。
 - 会话恢复（打开的文件、光标位置、书签、主题）。
+- 更新中心：标题栏更新按钮打开覆盖层，拉取 Gitee / GitHub Release，显示说明与历史版本；
+  可忽略指定版本。点「下载并更新」会下载 dmg 后自动替换当前 .app 并重启（`NPAppInstaller`
+  后台脚本完成挂载与替换，失败自动回滚），首次用 dmg 安装后无需再手动处理镜像。
 - 应用图标：紫色渐变超椭圆底 + 「折角白纸 + 左下角深色圆形加号」，与标签栏的新建文件图标同源；`Scripts/make-appicon.swift` 用 Core Graphics 矢量绘制并输出 16–1024px 全尺寸 iconset，`iconutil` 打包为 `Sources/NotePlusPlus/Resources/AppIcon.icns`。小尺寸（16/32px）自动放大内部图案并加粗加号，保证 Dock / 列表视图可辨。预览见 `Docs/应用图标预览.png`、`Docs/AppIcon-1024.png`。
 - 引擎抽象 `EditorEngine`；默认使用可运行的 AppKit 原生引擎。
 - Objective-C++ 桥接目标 `CScintillaBridge` 与 Scintilla 接入点。
@@ -34,7 +37,7 @@
 
 - Scintilla / Lexilla 真实内核编译接入。
 - 外部修改检测的更多提示策略（当前为弹窗询问重新加载 / 保留）。
-- 插件系统、自动更新器、命令面板、AI 辅助、云同步、UDL 等 V2/V3 功能。
+- 插件系统、命令面板、AI 辅助、云同步、UDL 等 V2/V3 功能。
 
 ## 编译与运行
 
