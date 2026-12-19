@@ -14,8 +14,6 @@ final class NPMenuBarView: NSView {
         let symbol: String?
         /// 只显示图标、不显示文字（如最右侧的设置按钮）
         let iconOnly: Bool
-        /// 自定义图标（优先于 symbol），如跟随系统的自绘图
-        let image: NSImage?
         /// 开关型图标按钮的开启状态：开启时用强调色高亮（如标题栏的资源管理器按钮）
         let active: Bool
         /// 强调胶囊样式：强调色填充、白色图标与文字（如「有可用更新」按钮）
@@ -26,13 +24,12 @@ final class NPMenuBarView: NSView {
         let onTap: (() -> Void)?
 
         init(_ title: String, _ menu: NSMenu? = nil, symbol: String? = nil, iconOnly: Bool = false,
-             image: NSImage? = nil, active: Bool = false, prominent: Bool = false,
+             active: Bool = false, prominent: Bool = false,
              badgeTitle: String? = nil, onTap: (() -> Void)? = nil) {
             self.title = title
             self.menu = menu
             self.symbol = symbol
             self.iconOnly = iconOnly
-            self.image = image
             self.active = active
             self.prominent = prominent
             self.badgeTitle = badgeTitle
@@ -127,7 +124,7 @@ final class NPMenuBarView: NSView {
         buttons = []
         for (index, spec) in menus.enumerated() {
             let button = NPMenuButton(title: spec.title, symbol: spec.symbol,
-                                      iconOnly: spec.iconOnly, image: spec.image,
+                                      iconOnly: spec.iconOnly,
                                       active: spec.active, prominent: spec.prominent,
                                       badgeTitle: spec.badgeTitle)
             button.tag = index
@@ -166,6 +163,8 @@ private final class NPMenuButton: NSButton {
     var isActive: Bool
     /// 强调胶囊样式（强调色底 + 白字）
     let isProminent: Bool
+    /// 图标对应的 SF Symbol 名称；界面缩放变化时据此重建图标
+    private let symbolName: String?
 
     /// 纯图标按钮占位宽度；强调胶囊按图标 + 文字实际宽度撑开
     var preferredIconWidth: CGFloat {
@@ -177,11 +176,13 @@ private final class NPMenuButton: NSButton {
     /// 主题变化时换色
     func applyPalette(_ palette: NPPalette) {
         self.palette = palette
+        refreshSymbolImage()
         applyStyle(highlighted: isHovered)
     }
 
-    init(title: String, symbol: String?, iconOnly: Bool = false, image customImage: NSImage? = nil,
+    init(title: String, symbol: String?, iconOnly: Bool = false,
          active: Bool = false, prominent: Bool = false, badgeTitle: String? = nil) {
+        self.symbolName = symbol
         self.isIconOnly = iconOnly
         self.isActive = active
         self.isProminent = prominent
@@ -193,23 +194,25 @@ private final class NPMenuButton: NSButton {
         alignment = .center
         wantsLayer = true
         layer?.cornerRadius = prominent ? NPUI.scaled(5) : 3
-        if let customImage {
-            image = customImage
-            imagePosition = iconOnly && !prominent ? .imageOnly : .imageLeading
-            imageScaling = .scaleProportionallyDown
-            imageHugsTitle = true
-        } else if let symbol, let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
-            let config = NSImage.SymbolConfiguration(pointSize: iconOnly ? 12 : 11, weight: .regular)
-            image = icon.withSymbolConfiguration(config) ?? icon
-            imagePosition = iconOnly && !prominent ? .imageOnly : .imageLeading
-            imageScaling = .scaleProportionallyDown
-            // 收紧图标与文字间距
-            imageHugsTitle = true
-        }
+        refreshSymbolImage()
         if iconOnly {
             npTooltip = title
         }
         applyStyle(highlighted: false)
+    }
+
+    /// 统一由 NPTitleBarIcon 生成：图标按 13/14pt、medium 字重绘制，
+    /// 并放进同尺寸画布，保证同一行按钮的图标大小与文字间距一致。
+    private func refreshSymbolImage() {
+        guard let symbolName else { return }
+        let icon = isIconOnly
+            ? NPTitleBarIcon.standalone(symbolName)
+            : NPTitleBarIcon.inline(symbolName)
+        guard let icon else { return }
+        image = icon
+        imagePosition = isIconOnly && !isProminent ? .imageOnly : .imageLeading
+        imageScaling = .scaleProportionallyDown
+        imageHugsTitle = true
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }

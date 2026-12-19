@@ -15,64 +15,14 @@ enum NPThemeMode: String, CaseIterable {
         }
     }
 
-    /// 标题栏按钮与菜单里使用的 SF Symbol（跟随系统用自绘图标，这里返回空）
+    /// 标题栏按钮使用的 SF Symbol（跟随系统用「半明半暗圆」表示自动外观）
     var symbol: String {
         switch self {
         case .light: return "sun.max"
         case .dark: return "moon"
-        case .system: return ""
+        case .system: return "circle.lefthalf.filled"
         }
     }
-
-    /// 标题栏按钮图标：亮/暗用 SF Symbol，跟随系统用自绘「月亮 + 太阳光芒」
-    var titleBarIcon: NSImage? {
-        switch self {
-        case .light, .dark:
-            guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) else { return nil }
-            let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
-            return image.withSymbolConfiguration(config) ?? image
-        case .system:
-            return NPThemeIcon.systemMode
-        }
-    }
-}
-
-/// 自绘主题图标。
-enum NPThemeIcon {
-    /// 跟随系统：左下弯月 + 右上三道太阳光芒（模板图，跟随文字颜色）
-    static let systemMode: NSImage = {
-        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ -> Bool in
-            NSColor.black.setStroke()
-
-            // 弯月：外圆弧 + 内圆弧围成的月牙轮廓
-            let moon = NSBezierPath()
-            moon.appendArc(withCenter: NSPoint(x: 6.2, y: 7.6), radius: 4.4,
-                           startAngle: 104.5, endAngle: 340)
-            moon.appendArc(withCenter: NSPoint(x: 8.4, y: 9.6), radius: 4.0,
-                           startAngle: 299, endAngle: 145.6, clockwise: true)
-            moon.close()
-            moon.lineWidth = 1.5
-            moon.lineJoinStyle = .round
-            moon.stroke()
-
-            // 太阳光芒
-            func ray(_ from: NSPoint, _ to: NSPoint) {
-                let path = NSBezierPath()
-                path.move(to: from)
-                path.line(to: to)
-                path.lineWidth = 1.6
-                path.lineCapStyle = .round
-                path.stroke()
-            }
-            ray(NSPoint(x: 11.8, y: 15.0), NSPoint(x: 11.8, y: 13.6))
-            ray(NSPoint(x: 13.4, y: 14.4), NSPoint(x: 14.4, y: 13.4))
-            ray(NSPoint(x: 14.0, y: 11.6), NSPoint(x: 15.4, y: 11.6))
-
-            return true
-        }
-        image.isTemplate = true
-        return image
-    }()
 }
 
 /// 参考设计稿取样的十六进制色（sRGB）。

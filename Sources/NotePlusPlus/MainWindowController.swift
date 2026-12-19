@@ -2184,9 +2184,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             ),
             NPMenuBarView.MenuSpec(
                 "主题",
-                symbol: NPTheme.mode.symbol.isEmpty ? nil : NPTheme.mode.symbol,
+                symbol: NPTheme.mode.symbol,
                 iconOnly: true,
-                image: NPTheme.mode.titleBarIcon,
                 onTap: { [weak self] in self?.cycleThemeMode() }
             ),
             NPMenuBarView.MenuSpec(
