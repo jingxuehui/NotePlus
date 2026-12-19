@@ -446,7 +446,7 @@ final class NPSettingsWindowController: NSWindowController {
             name.frame = NSRect(x: 76, y: 52, width: 120, height: 20)
             header.addSubview(name)
 
-            let pill = NSTextField(labelWithString: "v\(version)")
+            let pill = pillLabel("v\(version)")
             pill.font = NPUI.font(10, .medium)
             pill.alignment = .center
             pill.textColor = .white
@@ -585,7 +585,7 @@ final class NPSettingsWindowController: NSWindowController {
             iconView.imageScaling = .scaleProportionallyUpOrDown
             doc.addSubview(iconView)
 
-            let badge = NSTextField(labelWithString: "+")
+            let badge = pillLabel("+")
             badge.alignment = .center
             badge.font = NPUI.font(13, .bold)
             badge.textColor = .white
@@ -635,7 +635,7 @@ final class NPSettingsWindowController: NSWindowController {
             totalW -= pillGap
             var px = (width - totalW) / 2
             for (tech, w) in pillFrames {
-                let p = NSTextField(labelWithString: tech)
+                let p = pillLabel(tech)
                 p.font = NPUI.font(12)
                 p.alignment = .center
                 p.textColor = palette.textButtonText
@@ -732,6 +732,13 @@ final class NPSettingsWindowController: NSWindowController {
 
         cards.append((view, keywords))
         return view
+    }
+
+    /// 定高胶囊 / 徽章标签：文字在 frame 内竖直居中（NSTextField 默认贴顶绘制）
+    private func pillLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.cell = NPSettingsPillCell(textCell: text)
+        return label
     }
 
     /// 灰底的伪下拉 / 只读值展示
@@ -1371,6 +1378,19 @@ final class NPDropdownFieldView: NSView {
     // 注意 hitTest 的 point 是父视图坐标，必须用 frame 判断（用 bounds 会把命中区错位到下方）
     override func hitTest(_ point: NSPoint) -> NSView? {
         frame.contains(point) ? self : nil
+    }
+}
+
+// MARK: - 胶囊内文字竖直居中
+
+/// 定高胶囊里的文字竖直居中：NSTextField 默认从顶部开始绘制
+private final class NPSettingsPillCell: NSTextFieldCell {
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        var result = super.drawingRect(forBounds: rect)
+        let textHeight = cellSize(forBounds: rect).height
+        result.origin.y = rect.midY - textHeight / 2
+        result.size.height = textHeight
+        return result
     }
 }
 
